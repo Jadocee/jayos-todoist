@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+#
+# The command line, exercised through the real binary, with no token and no
+# network.
+#
+#   tests/shell/test-cli.sh
+#
+# Runs the program in JAYOS_TODOIST_BIN_DIR, or target/release, or
+# target/debug, the first that holds it. tools/check.sh points it at the
+# debug build it has just made, and packaging/steps.sh's check at the release
+# build it is about to package.
+#
+# WHY THIS EXISTS, NEXT TO THE RUST TESTS
+#
+# `cargo test` covers the functions: the token's redaction, the unwrapping of
+# a response, the sort, the date hint. It cannot cover what JayOS actually
+# sees, which is stdout and the exit status of a command it runs with no
+# terminal -- the top bar polls `status`, the popup and the launcher run the
+# rest, and every one of them parses stdout as JSON. A diagnostic on stdout,
+# or a verb that answers nothing where it should answer an empty list, is a
+# widget that draws nothing and says nothing, and only a run of the binary
+# finds it.
+#
+# Every case runs with a home, a config root and a settings file of its own,
+# so the machine's token is never read, and with no token there is nothing to
+# send: no case here reaches the network.
+
+set -uo pipefail
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+if [[ -n "${JAYOS_TODOIST_BIN_DIR:-}" ]]; then
+    DIR=$JAYOS_TODOIST_BIN_DIR
+elif [[ -x "$SRC/target/release/jayos-todoist" ]]; then
+    DIR="$SRC/target/release"
+else
+    DIR="$SRC/target/debug"
+fi
+BIN="$DIR/jayos-todoist"
+
+if [[ ! -x "$BIN" ]]; then
+    echo "  no jayos-todoist in $DIR: run cargo build, or set JAYOS_TODOIST_BIN_DIR" >&2
+    exit 2
+fi
+if ! command -v jq >/dev/null 2>&1; then
+    # jq, not python3: JayOS has no Python, and jq is in the recipes'
+    # checkdepends. Every case below reads JSON, so with no jq none can run.
+    echo "  test-cli not exercised: jq is not installed" >&2
+    exit 2
+fi
+
+PASS=0
+FAIL=0
+SKIP=0
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/jayos-todoist-cli.XXXXXX")" || exit 2
+trap 'rm -rf "${WORK:?}"' EXIT
+
+pass() { PASS=$((PASS + 1)); printf '  \033[32mok\033[0m   %s\n' "$1"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  \033[31mfail\033[0m %s\n' "$1"; }
+skip() { printf '  skip %s\n' "$1"; SKIP=$((SKIP + 1)); }
+check() { # check <what> <expected> <actual>
+    if [[ "$2" == "$3" ]]; then pass "$1"; else
+        bad "$1"; printf '         expected: %s\n' "$2"; printf '         actual:   %s\n' "$3"; fi
+}
+
+# A home of its own: no token file, and a settings file the case writes. The
+# shell's own variables are dropped too, so a desktop's QS_SHELL_DIR cannot
+# point the settings read at the real ones.
+mkdir -p "$WORK/home" "$WORK/config/quickshell" "$WORK/runtime"
+SETTINGS="$WORK/config/quickshell/settings.json"
+run() { # run <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
+    env -i PATH="$PATH" HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" \
+        XDG_RUNTIME_DIR="$WORK/runtime" QS_SETTINGS="$SETTINGS" \
+        "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
+    echo $?
+}
+
+echo
+echo "no token: the shapes the shell reads"
+printf '{}\n' > "$SETTINGS"
+ST=$(run status)
+check "status answers that nothing is configured, and succeeds" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run)
+check "and no verb at all is status" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run search milk)
+check "search answers an empty list, and succeeds" "0|[]" "$ST|$(cat "$WORK/out")"
+ST=$(run upcoming)
+check "upcoming answers as status does" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run project 6Jf8VQXxpwv56VQ7)
+check "and so does project" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run projects)
+check "projects answers that nothing is configured, with no projects" \
+    '0|{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run due-soon 10)
+check "due-soon answers as status does" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+check "and with no token, nothing is kept: no cache is made" "none" \
+    "$(if [[ -e "$WORK/home/.cache" ]]; then echo made; else echo none; fi)"
+ST=$(run complete 6X7rM8997g3RQmvh)
+check "complete fails with the reason in the envelope" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+ST=$(run add buy milk)
+check "and so does add" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+ST=$(run reopen 6X7rM8997g3RQmvh)
+check "and reopen" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+ST=$(run postpone 6X7rM8997g3RQmvh tomorrow)
+check "and postpone" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+
+# The settings key, in each shape that means "not configured": a null, a
+# false, an empty string, spaces, and a zero, which the Python read as falsy.
+for value in null false '""' '"   "' 0; do
+    printf '{"todoistToken": %s}\n' "$value" > "$SETTINGS"
+    ST=$(run status)
+    check "todoistToken $value is no token" "0|false" "$ST|$(jq -r '.configured' "$WORK/out")"
+done
+# An empty token file is no token: the settings are read in its place, and
+# here they hold none.
+printf '' > "$WORK/config/quickshell/todoist-token"
+printf '{}\n' > "$SETTINGS"
+ST=$(run status)
+check "an empty token file is no token" "0|false" "$ST|$(jq -r '.configured' "$WORK/out")"
+rm -f "$WORK/config/quickshell/todoist-token"
+
+echo
+echo "check, which a person reads"
+ST=$(run check)
+check "check with no token exits 1" 1 "$ST"
+check "and says so on its first line" "no token configured" "$(head -n 1 "$WORK/out")"
+check "naming the token file under the config root it reads" "1" \
+    "$(grep -cF "install -m600 /dev/null $WORK/config/quickshell/todoist-token" "$WORK/out")"
+
+echo
+echo "what is not a verb"
+ST=$(run frobnicate)
+check "an unknown verb exits 2, the status for a command that ran nothing" 2 "$ST"
+check "with an envelope on stdout that says which" "false|unknown command: frobnicate" \
+    "$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+check "and the verbs it has on stderr" "1" \
+    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone, due-soon' "$WORK/err")"
+
+echo
+echo "stdout is only ever the answer"
+# Every verb whose stdout the shell parses, each answering one JSON document
+# and nothing else, with no token: a diagnostic on stdout is a widget that
+# draws nothing.
+printf '{}\n' > "$SETTINGS"
+for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects" \
+    "reopen 1" "postpone 1 tomorrow" "postpone 1" "due-soon" "due-soon 15"; do
+    # shellcheck disable=SC2086
+    run $args >/dev/null
+    check "$args prints exactly one JSON document" "1" "$(jq -s 'length' "$WORK/out" 2>/dev/null || echo none)"
+done
+
+echo
+SKIPPED=""
+(( SKIP > 0 )) && SKIPPED=", $SKIP not exercised"
+if (( FAIL > 0 )); then
+    printf '  \033[31m%d passed, %d failed%s\033[0m\n' "$PASS" "$FAIL" "$SKIPPED"
+    exit 1
+fi
+printf '  \033[32m%d passed%s\033[0m\n' "$PASS" "$SKIPPED"
+exit 0

@@ -1,0 +1,264 @@
+# How jayos-todoist works
+
+`jayos-todoist` is the one command between the JayOS shell and a Todoist
+account. The shell never speaks to Todoist itself: its top bar, its Todoist
+popup, its launcher and its Todoist page run this command from `/usr/bin`
+(`Paths.pkgBin` in its QML, `QS_PKG_BIN` in its shell scripts) and read what
+it prints. Each claim below says what it stands on: **run** where a test here
+runs it, **read** where it stands on Todoist's API reference or on another
+program's code, read and not run.
+
+## The verbs
+
+| Verb | Asks Todoist | Prints |
+|---|---|---|
+| `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error, stale, cached_at}` |
+| `complete <id>` | `POST /api/v1/tasks/<id>/close` | `{"ok": true}`, or `{"ok": false, "error": ...}` and exit 1 |
+| `add [--project=<id>] <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}`, then `POST /api/v1/tasks/<new id>/move` with `{"project_id": ...}` where the text names no project | the same envelope, and `message` where the move did not happen |
+| `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
+| `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
+| `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
+| `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |
+| `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error, stale, cached_at}` |
+| `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
+| `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date | the same envelope |
+| `due-soon [minutes]` | `GET /api/v1/tasks/filter?query=today \| tomorrow&lang=en&limit=200` | what `status` prints, of the tasks due at a time in the next minutes not named before |
+
+`contract/verbs.txt` lists them, made from the dispatch in `main()`, and
+`contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
+`project-keys.txt` list the keys, made from the structs that print them.
+
+A task is `{id, content, priority, due, url, day, time, recurring,
+project_id}`, the first five as the shell has always read them. `due` is
+Todoist's `due.date`, a day or a day and a time, and empty for a task with
+none. `day` and `time` are when it falls on this machine's clock, `YYYY-MM-DD`
+and `HH:MM`, and `time` is empty for a task due on a day. Todoist sends a time
+two ways: floating, `2026-12-04T09:30:00`, which is that time wherever the
+person is and is read as written; and fixed, `2026-12-03T22:30:00Z`, an
+instant in UTC, which is moved to the local offset, so that a task fixed to
+another zone lands on the day the clock here says, and is overdue by that
+day rather than by the date in UTC. `recurring` is `due.is_recurring`.
+**Run**: the unit tests of each shape on clocks ten hours either side of
+UTC, and `tests/shell/test-api.sh` on a clock ten hours ahead. **Read**: the
+three shapes, from the reference's *Due dates*.
+
+**`upcoming` is today and the days after it.** `upcoming 7`, the default, is
+today and the six days after; any number from 1 to 28 is taken, a larger one
+is 28, and one that is not a number is 7. Overdue tasks are left to `status`,
+whose view lists them, and undated ones fall on no day. The filter asks
+Todoist for `today | next N days`; whether `next N days` counts today is not
+something the reference says, so today is joined to it, and the program then
+keeps exactly the window by each task's `day`, whatever the filter's edges.
+**Run**: the unit tests of the window and the stand-in's cases over a week
+with a task on each edge. **Read**: that Todoist reads `next N days`, from
+its help on filters, which the reference links to and does not reproduce.
+
+**The clock is read once, before any request.** `day`, `time`, today and
+the overdue count all come from the local offset, which time 0.3.55 refuses
+to read while the process has a second thread (`src/sys/refresh_tz/unix.rs`,
+since that thread could be changing `TZ`). ureq 3.5.2 looks a host name up
+on a thread of its own whenever a request has a deadline
+(`src/unversioned/resolver.rs`, `resolve_async`), every request here has
+one, and a lookup that outlived its deadline leaves the thread running. So
+`main` reads the clock before it parses its arguments, and everything after
+is handed that reading; read after a request, the offset fell back to UTC
+whenever the thread was still alive, and a morning in Sydney counted
+yesterday's tasks as due today. **Run**: a unit test that reads `main()` for
+the order and the code for a second read, and the stand-in's case through
+`localhost`, a name that is looked up on that thread. **Read**: the thread,
+and time's refusal while it lives, from the two crates' sources; no test
+here makes the thread outlive a request, so the race itself has not run.
+
+**`project` is every task still open in one project**, dated or not, sorted
+and counted as `status` is and cut to fifty. `projects` lists the account's
+projects, each `{id, name, color, inbox}`: `color` is Todoist's name for it,
+and `inbox` marks the Inbox, where Quick Add puts a task that names no
+project. A project's id is held to what a task's is (below) before anything
+is sent, and one that is not an id is `"not a project id"`. **Run**: the
+stand-in's cases. **Read**: the fields, from the reference's *Projects*.
+
+**`status` exits 0 even when it failed.** The shell polls it and reads
+`error` out of the document: `"unauthorised"` for a 401 or 403, `"http
+<code>"` for another status, and `"unreachable"` for a network that did not
+answer or a body that would not parse. A non-zero exit would tell a poller
+nothing it does not already have. **Run**: `tests/shell/test-cli.sh` with no
+token, `tests/shell/test-api.sh` over a 401, a 403, a 404, a 500, a body
+that is not JSON, one cut short and a connection closed unanswered, and the
+unit tests of the error's words.
+
+**The count is everything due, and the list is twenty.** `count` and
+`overdue` count every task the filter matched, up to the 200 a page holds,
+where Todoist's default page of fifty would have stopped the count at fifty;
+`tasks` holds the first twenty by day, then priority, then content
+(`upcoming` and `project` hold fifty). A task is overdue when the day it falls
+on is before today in the local time zone, so an evening's task is not red
+for anyone west of Greenwich. **Run**: the unit tests, and the stand-in's
+cases of the page asked for.
+
+**`add` lands in today.** Text with no word that reads as a date --
+`today`, `tomorrow`, a weekday, a month, `next `, `in `, `at `, `am`, `pm`
+or `/`, matched as substrings -- gets ` today` appended, so a quick add lands
+in the view the shell shows. Todoist's own Quick Add parser does the rest:
+`p1`, `#Project`, `@label` and natural-language dates are parsed by the
+server, as typing them into Todoist would. **Run**: the unit tests of the
+hint. **Read**: what Quick Add parses, from the API reference's *Quick Add*.
+
+**A close can be undone, and a task moved to another day.** `reopen` opens a
+closed task again, which is what the popup's Undo runs in the seconds after
+a close. A repeating task is not closed by a close but moved to its next
+date, which a reopen does not move back, so the popup offers no Undo for one
+and reads `recurring` to know. `postpone` takes `tomorrow`; `next week`, the
+Monday after today, as Todoist's own scheduler means it; or a date,
+`YYYY-MM-DD`, today or later. It reads the task first: one due on a day, or
+with no date, is given the new day as `due_date`, and one due at a floating
+time is given the new day at the same time, as `due_string`
+`YYYY-MM-DD HH:MM` with `due_lang` `en`, which is how Todoist writes a
+floating time in its own `due.string`. A repeating task is refused, since
+the reference says a date set from a date "does not allow you to create
+recurring due dates", so the new day would end the repetition; so is a time
+fixed to a zone, an instant this program would have to move in a zone it
+does not know. Both are left to Todoist. **Run**: the unit tests of each
+word and each shape, and the stand-in's cases of every one, which hold what
+is read, what is written and that a refusal writes nothing. **Read**: that
+Todoist parses the `due_string` as a floating time, from the reference's
+*Due dates*.
+
+**An id is letters, digits, `_` and `-`.** A task's id goes into the
+request's path, so `complete`, `reopen` and `postpone` refuse one with a `/`,
+a `?` or anything else before anything is sent: `../projects` would
+otherwise ask Todoist for another path, with the token. **Run**: the unit
+test, and the stand-in's cases, which hold that nothing is sent.
+
+**A default project.** `add --project=<id>` is the shell's default project
+for quick add. Quick Add takes no project but the one the text names, so a
+task whose text names none, no word that starts with `#`, is added and then
+moved there, unless it landed there already. A move that fails leaves the
+task added, in the Inbox, and says so in `message` with `ok` still `true`: a
+caller that read a failure as no task, and added again, would make two.
+Without `--project`, the answer to the add is not read, as before. **Run**:
+the stand-in's cases of each. **Read**: that Quick Add takes no project
+field, and that its answer is the new task, from the reference's *Quick
+Add* and *Move Task*.
+
+**`due-soon` names each task once, a lead ahead of its time.** It is the
+shell's reminders: run once a minute while they are on, with the lead the
+person chose, ten minutes where none is given and a day at most, it prints
+the tasks due at a time from now to the lead's end, the earliest first, and
+the shell raises a notification for each. A task due on a day and not at a
+time is never named, having no moment to be ahead of. `reminded.json`, in the
+cache directory below and 0600 as everything there is, records each task
+named with its `due`, so the next minute's run leaves it out, and a task
+moved to another time is named again, for that one; a record more than a
+day past its time is dropped as the next is made. Where the record cannot
+be kept, nothing is named and `error` is `"no record"`, since naming the
+tasks without it would name them every minute until they were due. A
+failure names nothing and serves nothing kept, since a reminder from an old
+answer could be of a task already done. **Run**: the unit tests of the
+window and the moment, and `tests/shell/test-api.sh` over the window's ends,
+a day's task, a time fixed to a zone and one floating on a clock ten hours
+ahead, a second run, a moved task, the record's pruning and its mode, a lead
+past a day, a failure, and a record that cannot be kept.
+
+## Offline
+
+**The last good answer is kept, and shown marked.** Each answer `status`,
+`upcoming`, `project` and `projects` read from Todoist is kept as it was
+printed, with `cached_at`, the moment it was read, under
+`$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/` where that is
+unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
+`project-<id>.json` and `projects.json`, each 0600 in a directory of 0700,
+which holds `due-soon`'s record beside them.
+Where Todoist cannot be asked -- nothing answers, an answer is cut short or
+is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
+5xx -- the view prints that answer again with `stale` true, `cached_at`
+saying when it was read, and `error` saying why this one was not, so that a
+reader that knows only the first five keys says the reason over the tasks,
+as it always did. A refused token, and any other 4xx, are said as they are
+with nothing served over them: the first needs the person, and a project
+that is gone is not to be shown as if it were there. The file holds the
+tasks' titles and nothing of the token, and is written beside its place and
+renamed over it, so a reader never finds half of one. A link at the
+directory's name, or a directory of another account's, is not used, and one
+open to other accounts is closed to them. An answer is kept cut to its view's
+length and served as it was read, counts and all: the marker is what says
+how old it is. It is not tied to an account, so a token changed while
+Todoist cannot be reached shows the last account's answer, marked, until
+Todoist answers. **Run**: `tests/shell/test-api.sh` over each failure that
+serves it and each that does not, the file's mode and contents, each view's
+file, a link, an open directory, a relative `XDG_CACHE_HOME` and a file that
+does not read; and the unit tests of which failures serve it.
+
+**A change made offline is not queued.** `complete`, `add`, `reopen` and
+`postpone` that cannot reach Todoist fail, and say so, rather than being kept
+to send later. A write that failed may still have run, since a deadline that
+passed after the request went says nothing of whether Todoist acted on it,
+and the REST endpoints these verbs use have nothing that makes sending one
+again safe: Todoist's reference says the API ignores `X-Request-Id`, and
+that a retry runs once only as a Sync command, by its command UUID. A close
+sent twice moves a repeating task on by two dates, and an add sent twice
+makes two tasks. Queuing safely would mean making every change a second
+way, through Sync commands whose UUIDs are kept until they are answered, for
+the minutes a network is down. **Read**: the reference's *Request IDs* and
+*Command UUID*.
+
+## The token
+
+The token is a bearer credential with full access to the account. It is read
+from `~/.config/quickshell/todoist-token` first (`$XDG_CONFIG_HOME` where
+set, and `QS_TODOIST_TOKEN_FILE` in place of the whole path), and from the
+shell's `settings.json`, key `todoistToken`, only when the file is missing or
+empty. The file can be `chmod 600`; the settings cannot be relied on to stay
+private. `contract/runtime.txt` lists what is read.
+
+It is **never printed**: `check` reports where it came from and how many
+characters it has, not what it is, and no error path carries it. It travels
+in the `Authorization` header and never in a URL, so nothing that formats a
+request or an error can carry it out of the process. A `{:?}` of it prints
+`Token(<redacted>)`. **Run**: the unit tests of the report and the
+redaction, `tests/shell/test-cli.sh`'s run of every verb with no token, and
+`tests/shell/test-api.sh`, which reads the header each request carried, and
+looks for the token in every request's path and query and in everything the
+program printed, after an answer and after each kind of failure.
+
+## Requests
+
+One host, `https://api.todoist.com/api/v1`, and a deadline of fifteen seconds
+over the whole request, not each read, so a server that dribbles a byte a
+second cannot hold the popup open. Todoist's reference gives fifteen seconds
+as its own processing timeout for a standard request. A body is read up to
+8 MiB. TLS is rustls, with the certificate roots compiled in. **Run**: the
+unit test that the code names one Todoist host. **Read**: the deadline and
+the TLS, from ureq's documentation.
+
+**A 429 is waited on once.** Todoist answers 429 when an account has made
+too many requests, with `Retry-After` in seconds. The request is sent once
+more after that wait, and only where the wait and a second attempt fit inside
+the fifteen seconds from the first request's start; a second 429, or a wait
+that does not fit, is the 429 returned, which `status` reports as `http 429`.
+A 429 is a request refused before it ran, so a close or an add sent again is
+not one made twice. `Retry-After` in another form than whole seconds, or
+missing, is read as one second. **Run**: `tests/shell/test-api.sh`, over a
+wait of one second, a second 429, a wait of thirty, and a close; and the unit
+tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
+from its reference's errors section.
+
+**A stand-in, and nowhere else.** `JAYOS_TODOIST_API` points every request at
+a stand-in Todoist, which is how `tests/shell/test-api.sh` runs each verb
+through real HTTP. It is taken only as plain HTTP to `127.0.0.1`, `[::1]` or
+`localhost`, with a port and a plain path: the token travels with every
+request, and a value naming any other host would send it there. Anything else
+is refused, said on stderr, and every request then fails as unreachable with
+nothing sent; a proxy the environment names is not used for the stand-in,
+since it would see the token. JayOS never sets it. **Run**:
+`tests/shell/test-api.sh`, over a user name before the host, HTTPS, another
+host and no port, each sending nothing; and the unit tests of what is taken.
+
+## What has run, and what has only been read
+
+Run here: `cargo test` (the program's unit tests and the copied `support`
+modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
+debug build, and `tests/shell/test-packaging.sh`. The stand-in,
+`tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
+says Todoist answers, so a case passing there says the program does what the
+reference describes. Read and not run: every request against Todoist itself,
+which no test here makes, and makepkg over either recipe.
