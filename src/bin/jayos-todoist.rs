@@ -8,6 +8,10 @@
 //!     jayos-todoist upcoming [days]     the next days' tasks, as status prints
 //!     jayos-todoist project <id>        one project's tasks, as status prints
 //!     jayos-todoist projects            the account's projects
+//!     jayos-todoist reopen <task-id>    open a closed task again
+//!     jayos-todoist postpone <task-id> <tomorrow | next week | YYYY-MM-DD>
+//!     jayos-todoist add --project=<id> <text...>   into a project, where the
+//!                                       text names none
 //!
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
@@ -487,8 +491,8 @@ struct Task {
 /// The filter is evaluated by Todoist, not here: it understands the account's
 /// timezone and recurrence rules, which reimplementing would get subtly wrong
 /// for anyone not in UTC.
-fn fetch_tasks(api: &Api, tok: &Token) -> Result<Vec<Task>, ReqError> {
-    fetch_tasks_with(|path, params| api.get(path, tok, params))
+fn fetch_tasks(api: &Api, tok: &Token, offset: UtcOffset) -> Result<Vec<Task>, ReqError> {
+    fetch_tasks_with(offset, |path, params| api.get(path, tok, params))
 }
 
 /// The one request `fetch_tasks` makes, through `get`, so that a test can
@@ -497,6 +501,7 @@ fn fetch_tasks(api: &Api, tok: &Token) -> Result<Vec<Task>, ReqError> {
 /// Every failure is returned as it came: BASE_V1 says why there is no host to
 /// fall back to.
 fn fetch_tasks_with(
+    offset: UtcOffset,
     get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
 ) -> Result<Vec<Task>, ReqError> {
     // `query`, not `filter`, and `lang` alongside it.
@@ -510,7 +515,7 @@ fn fetch_tasks_with(
     // Todoist's default page of fifty.
     let data =
         get("/tasks/filter", &[("query", "today | overdue"), ("lang", "en"), ("limit", PAGE)])?;
-    Ok(normalise(task_array(&data, &["results", "items"])))
+    Ok(normalise(task_array(&data, &["results", "items"]), offset))
 }
 
 /// The task array out of whatever the endpoint returned.
@@ -536,13 +541,9 @@ fn task_array<'a>(data: &'a Value, keys: &[&str]) -> &'a [Value] {
     value.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
-/// Only the fields the widget renders.
-fn normalise(raw: &[Value]) -> Vec<Task> {
-    normalise_at(raw, local_offset())
-}
-
-/// `normalise`, on a clock `offset` from UTC, so that a test can name it.
-fn normalise_at(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
+/// Only the fields the widget renders, with the day and time each falls on
+/// a clock `offset` from UTC: `Clock`'s, read before any request.
+fn normalise(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
     raw.iter()
         .filter(|t| t.is_object())
         .map(|t| {
@@ -665,22 +666,36 @@ fn priority_of(value: Option<&Value>) -> i64 {
     }
 }
 
-/// Today, in the timezone the user lives in.
+/// The local clock: its offset from UTC, and today's date by it.
 ///
-/// `date.today()` in the Python was local and this has to match: a task due
-/// today becomes overdue at local midnight, and using UTC would paint an
-/// evening's tasks red for everyone west of Greenwich.
-fn today_local() -> Date {
-    OffsetDateTime::now_utc().to_offset(local_offset()).date()
+/// Today in the timezone the user lives in, as `date.today()` in the Python
+/// was: a task due today becomes overdue at local midnight, and using UTC
+/// would paint an evening's tasks red for everyone west of Greenwich.
+///
+/// READ ONCE, FIRST THING IN `main`, before any request. `current_local_offset`
+/// refuses to answer while the process has more than one thread -- time
+/// 0.3.55's src/sys/refresh_tz/unix.rs asks num_threads first, since another
+/// thread could be changing TZ under the read -- and this process has a second
+/// one after a request has looked up a host name. ureq 3.5.2 resolves a name
+/// on a thread of its own whenever the request has a deadline
+/// (src/unversioned/resolver.rs, `resolve_async`), every request here has one,
+/// and a lookup that outlives its deadline leaves that thread running for
+/// good. Read after a request, the offset fell back to UTC whenever the thread
+/// was still alive, saying nothing, and a morning in Sydney counted
+/// yesterday's tasks as due today. UTC is still the answer where the offset
+/// cannot be read at all, which with one thread is a machine whose zone
+/// cannot be determined.
+#[derive(Debug, Clone, Copy)]
+struct Clock {
+    offset: UtcOffset,
+    today: Date,
 }
 
-/// The local UTC offset, or UTC when it cannot be determined.
-///
-/// `current_local_offset` refuses to answer in a process with more than one
-/// thread, which this is not -- the fallback is there so a future change that
-/// adds one degrades to UTC instead of panicking.
-fn local_offset() -> UtcOffset {
-    UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
+impl Clock {
+    fn read() -> Clock {
+        let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+        Clock { offset, today: OffsetDateTime::now_utc().to_offset(offset).date() }
+    }
 }
 
 /// Whether the day a task falls on is before today.
@@ -790,14 +805,14 @@ fn view(mut tasks: Vec<Task>, today: Date, max: usize) -> Status {
 /// Print a view: the tasks `fetch` finds, or why it found none.
 fn print_view(
     max: usize,
-    fetch: impl FnOnce(&Api, &Token, Date) -> Result<Vec<Task>, ReqError>,
+    clock: Clock,
+    fetch: impl FnOnce(&Api, &Token) -> Result<Vec<Task>, ReqError>,
 ) -> ExitCode {
     let Some(tok) = token() else {
         return emit::json(&Status::default());
     };
-    let today = today_local();
-    match fetch(&Api::new(), &tok, today) {
-        Ok(tasks) => emit::json(&view(tasks, today, max)),
+    match fetch(&Api::new(), &tok) {
+        Ok(tasks) => emit::json(&view(tasks, clock.today, max)),
         Err(error) => emit::json(&Status {
             configured: true,
             error: status_error(&error),
@@ -806,8 +821,8 @@ fn print_view(
     }
 }
 
-fn cmd_status() -> ExitCode {
-    print_view(MAX_TASKS, |api, tok, _| fetch_tasks(api, tok))
+fn cmd_status(clock: Clock) -> ExitCode {
+    print_view(MAX_TASKS, clock, |api, tok| fetch_tasks(api, tok, clock.offset))
 }
 
 // ── upcoming ─────────────────────────────────────────────────────────────────
@@ -818,10 +833,10 @@ fn cmd_status() -> ExitCode {
 /// Overdue tasks are left to `status`: the popup's Today view lists them, and
 /// listing them again here would put last week at the top of next week. So
 /// are undated ones, which fall on no day.
-fn cmd_upcoming(days: i64) -> ExitCode {
+fn cmd_upcoming(days: i64, clock: Clock) -> ExitCode {
     let days = days.clamp(1, MAX_DAYS);
-    print_view(MAX_LISTED, |api, tok, today| {
-        fetch_upcoming_with(today, days, |path, params| api.get(path, tok, params))
+    print_view(MAX_LISTED, clock, |api, tok| {
+        fetch_upcoming_with(clock, days, |path, params| api.get(path, tok, params))
     })
 }
 
@@ -840,13 +855,14 @@ fn upcoming_query(days: i64) -> String {
 }
 
 fn fetch_upcoming_with(
-    today: Date,
+    clock: Clock,
     days: i64,
     get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
 ) -> Result<Vec<Task>, ReqError> {
     let query = upcoming_query(days);
     let data = get("/tasks/filter", &[("query", &query), ("lang", "en"), ("limit", PAGE)])?;
-    Ok(within_days(normalise(task_array(&data, &["results", "items"])), today, days))
+    let tasks = normalise(task_array(&data, &["results", "items"]), clock.offset);
+    Ok(within_days(tasks, clock.today, days))
 }
 
 /// The tasks that fall on today or one of the `days - 1` days after it.
@@ -917,7 +933,7 @@ fn projects_of(raw: &[Value]) -> Vec<Project> {
 }
 
 /// One project's tasks, every one still open in it, dated or not.
-fn cmd_project(project_id: Option<&str>) -> ExitCode {
+fn cmd_project(project_id: Option<&str>, clock: Clock) -> ExitCode {
     let project_id = project_id.unwrap_or("").trim().to_string();
     if project_id.is_empty() {
         return emit::json(&Status {
@@ -926,17 +942,18 @@ fn cmd_project(project_id: Option<&str>) -> ExitCode {
             ..Status::default()
         });
     }
-    print_view(MAX_LISTED, |api, tok, _| {
-        fetch_project_with(&project_id, |path, params| api.get(path, tok, params))
+    print_view(MAX_LISTED, clock, |api, tok| {
+        fetch_project_with(&project_id, clock.offset, |path, params| api.get(path, tok, params))
     })
 }
 
 fn fetch_project_with(
     project_id: &str,
+    offset: UtcOffset,
     get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
 ) -> Result<Vec<Task>, ReqError> {
     let data = get("/tasks", &[("project_id", project_id), ("limit", PAGE)])?;
-    Ok(normalise(task_array(&data, &["results"])))
+    Ok(normalise(task_array(&data, &["results"]), offset))
 }
 
 // ── search ───────────────────────────────────────────────────────────────────
@@ -954,7 +971,7 @@ fn fetch_project_with(
 /// Every failure is an empty array, including a rejected token. appLauncher.qml
 /// shows "No matching tasks" for that, which is wrong but is what it has always
 /// shown -- and the launcher has no room to explain an API error mid-keystroke.
-fn cmd_search(term: &str) -> ExitCode {
+fn cmd_search(term: &str, clock: Clock) -> ExitCode {
     let term = term.trim();
     let Some(tok) = token() else {
         return emit::empty_list();
@@ -969,7 +986,7 @@ fn cmd_search(term: &str) -> ExitCode {
         // list rather than the document, so a response in any other shape is
         // no results.
         Ok(data) => {
-            let mut tasks = normalise(task_array(&data, &["results"]));
+            let mut tasks = normalise(task_array(&data, &["results"]), clock.offset);
             tasks.truncate(MAX_TASKS);
             emit::json(&tasks)
         }
@@ -979,6 +996,16 @@ fn cmd_search(term: &str) -> ExitCode {
 
 // ── complete ─────────────────────────────────────────────────────────────────
 
+/// Whether `id` can be a task's id: letters, digits, `_` and `-`, which are
+/// what Todoist's ids are made of.
+///
+/// The id goes into the request's path, so one with a `/`, a `?` or a `..`
+/// in it would ask for another path on Todoist than the task's -- with the
+/// token -- and is refused before anything is sent.
+fn task_id_ok(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 fn cmd_complete(task_id: Option<&str>) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
@@ -986,6 +1013,9 @@ fn cmd_complete(task_id: Option<&str>) -> ExitCode {
     };
     if task_id.is_empty() {
         return emit::failure("complete needs a task id");
+    }
+    if !task_id_ok(task_id) {
+        return emit::failure("that is not a task id");
     }
 
     let api = Api::new();
@@ -1006,6 +1036,125 @@ fn close_task_with(
     post: impl FnOnce(&str) -> Result<(), ReqError>,
 ) -> Result<(), ReqError> {
     post(&format!("/tasks/{task_id}/close"))
+}
+
+// ── reopen ───────────────────────────────────────────────────────────────────
+
+/// Open a closed task again: what the popup's Undo runs, a few seconds after
+/// a close.
+///
+/// Todoist puts a reopened task back with its subtasks and its section. A
+/// repeating task is not closed by a close but moved to its next date, which
+/// a reopen does not move back; the popup offers no Undo for one, and the
+/// `recurring` key is how it knows.
+fn cmd_reopen(task_id: Option<&str>) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("reopen needs a task id");
+    }
+    match post_empty(&Api::new(), &format!("/tasks/{task_id}/reopen"), &tok) {
+        Ok(()) => emit::success(),
+        Err(_) => emit::failure("could not reopen the task"),
+    }
+}
+
+// ── postpone ─────────────────────────────────────────────────────────────────
+
+/// Move a task to another day: tomorrow, next week, or a date.
+///
+/// The task is read first, since how its date is written depends on what it
+/// is. A task due on a day is given the new day, and one due at a floating
+/// time the new day at the same time. Two are refused, with the reason:
+///
+///   A repeating task's date is its rule. Todoist's reference says that a
+///   date set from a date "does not allow you to create recurring due dates",
+///   so writing the new day would end the repetition, which is not what
+///   postponing means.
+///
+///   A time fixed to a zone is an instant in UTC, and moving it a day here
+///   would be arithmetic in a zone this program does not know.
+///
+/// Both are left to Todoist, where the person can see what changes.
+fn cmd_postpone(task_id: Option<&str>, when: &str, clock: Clock) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("postpone needs a task id");
+    }
+    let Some(target) = postpone_date(when, clock.today) else {
+        return emit::failure(
+            "postpone takes tomorrow, next week, or a date from today on, YYYY-MM-DD",
+        );
+    };
+
+    let api = Api::new();
+    let path = format!("/tasks/{task_id}");
+    let task = match api.get(&path, &tok, &[]) {
+        Ok(task) => task,
+        Err(error) => {
+            return emit::failure(format!("could not read the task: {}", status_error(&error)))
+        }
+    };
+    let body = match postpone_body(&task, target) {
+        Ok(body) => body,
+        Err(why) => return emit::failure(why),
+    };
+    match api.post(&path, &tok, Some(&body)) {
+        Ok(_) => emit::success(),
+        Err(error) => {
+            emit::failure(format!("could not postpone the task: {}", status_error(&error)))
+        }
+    }
+}
+
+/// The day `when` names, counted from `today`: `tomorrow`; `next week`, the
+/// Monday after today, as Todoist's own scheduler means it; or a date,
+/// `YYYY-MM-DD`, today or later. `None` for anything else, a day already gone
+/// among it.
+fn postpone_date(when: &str, today: Date) -> Option<Date> {
+    let when = when.trim().to_lowercase();
+    let when = when.split_whitespace().collect::<Vec<_>>().join(" ");
+    match when.as_str() {
+        "tomorrow" => today.next_day(),
+        "next week" => {
+            let days = 7 - i64::from(today.weekday().number_days_from_monday());
+            today.checked_add(time::Duration::days(days))
+        }
+        date if date.chars().count() == 10 => parse_due_date(date).filter(|day| *day >= today),
+        _ => None,
+    }
+}
+
+/// The body that gives `task` the day `target`, or why it will not be given
+/// one here.
+fn postpone_body(task: &Value, target: Date) -> Result<Value, &'static str> {
+    let due = match task.get("due") {
+        Some(due @ Value::Object(_)) => due,
+        // A task with no date is given the day.
+        _ => return Ok(serde_json::json!({ "due_date": date_text(target) })),
+    };
+    if due.get("is_recurring") == Some(&Value::Bool(true)) {
+        return Err("a repeating task's date is its rule, so it is postponed in Todoist");
+    }
+    let date = text_of(due.get("date"));
+    if date.ends_with('Z') {
+        return Err("a task fixed to a time zone is postponed in Todoist");
+    }
+    match parse_clock(&date) {
+        // The day at the same floating time, written as Todoist itself
+        // writes one in `due.string`, and read in English whatever language
+        // the account's dates are.
+        Some(clock) => Ok(serde_json::json!({
+            "due_string": format!("{} {}", date_text(target), hh_mm(clock)),
+            "due_lang": "en",
+        })),
+        None => Ok(serde_json::json!({ "due_date": date_text(target) })),
+    }
 }
 
 // ── add ──────────────────────────────────────────────────────────────────────
@@ -1066,7 +1215,13 @@ fn with_date_hint(content: &str) -> String {
 /// natural-language dates exactly as typing into Todoist would. Building a task
 /// object here instead would mean reimplementing that parser and getting it
 /// subtly wrong -- and it is the reason quick add is worth having at all.
-fn cmd_add(text: &str) -> ExitCode {
+///
+/// `--project=<id>` is the shell's default project. Quick Add takes no
+/// project but the one the text names, so a task whose text names none is
+/// added, then moved there. A move that fails leaves the task added, in the
+/// Inbox, and says so with `ok` still true: the add happened, and a caller
+/// that took a failure for no task and added again would make two.
+fn cmd_add(text: &str, project: Option<&str>) -> ExitCode {
     let text = text.trim();
     let Some(tok) = token() else {
         return emit::failure("no token configured");
@@ -1076,15 +1231,44 @@ fn cmd_add(text: &str) -> ExitCode {
     }
 
     let content = with_date_hint(text);
-    // No v2 fallback and no reading of the response: the Python sent this to
-    // v1 and looked only at whether the request threw.
     let body = serde_json::json!({ "text": content });
-    match Api::new().post("/tasks/quick", &tok, Some(&body)) {
-        Ok(_) => emit::success(),
+    let api = Api::new();
+    let mut response = match api.post("/tasks/quick", &tok, Some(&body)) {
+        Ok(response) => response,
         // status_error's vocabulary, which names the problem without naming
         // the credential.
-        Err(error) => emit::failure(format!("could not add the task: {}", status_error(&error))),
+        Err(error) => {
+            return emit::failure(format!("could not add the task: {}", status_error(&error)))
+        }
+    };
+    let project = project.map(str::trim).filter(|p| !p.is_empty());
+    let Some(project) = project.filter(|_| !names_a_project(text)) else {
+        // No reading of the response: the Python sent this to v1 and looked
+        // only at whether the request threw.
+        return emit::success();
+    };
+
+    let added = read_json(&mut response).unwrap_or(Value::Null);
+    let id = text_of(added.get("id"));
+    if !task_id_ok(&id) {
+        return emit::success_with("added to the Inbox: Todoist did not say which task to move");
     }
+    if text_of(added.get("project_id")) == project {
+        return emit::success();
+    }
+    let to = serde_json::json!({ "project_id": project });
+    match api.post(&format!("/tasks/{id}/move"), &tok, Some(&to)) {
+        Ok(_) => emit::success(),
+        Err(_) => {
+            emit::success_with("added to the Inbox: it could not be moved to the default project")
+        }
+    }
+}
+
+/// Whether the text names a project the way Quick Add reads one, `#Name`:
+/// a word that starts with `#` and has more after it.
+fn names_a_project(text: &str) -> bool {
+    text.split_whitespace().any(|word| word.len() > 1 && word.starts_with('#'))
 }
 
 // ── check ────────────────────────────────────────────────────────────────────
@@ -1131,7 +1315,7 @@ fn write_text(text: &str) {
     }
 }
 
-fn cmd_check() -> ExitCode {
+fn cmd_check(clock: Clock) -> ExitCode {
     let Some(tok) = token() else {
         write_text(&no_token_report(&paths::config_root()));
         return ExitCode::from(1);
@@ -1151,7 +1335,7 @@ fn cmd_check() -> ExitCode {
     // Printed as it goes rather than assembled and printed at the end: this
     // request can take fifteen seconds, and the lines above are what tell the
     // person the wait is the network rather than the token.
-    match fetch_tasks(&Api::new(), &tok) {
+    match fetch_tasks(&Api::new(), &tok, clock.offset) {
         Err(ReqError::Http(code)) => {
             let reason = if code == 401 || code == 403 {
                 "unauthorised".to_string()
@@ -1166,8 +1350,7 @@ fn cmd_check() -> ExitCode {
             ExitCode::from(1)
         }
         Ok(tasks) => {
-            let today = today_local();
-            let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
+            let overdue = tasks.iter().filter(|t| is_overdue(t, clock.today)).count();
             write_text(&format!(
                 "  {} task(s) due today or overdue, {overdue} overdue\n",
                 tasks.len()
@@ -1178,23 +1361,33 @@ fn cmd_check() -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let clock = Clock::read();
     let args = Args::from_env();
     match args.command_or("status") {
-        "status" => cmd_status(),
+        "status" => cmd_status(clock),
         // One argument in every call site, but joined the way the Python's
         // `" ".join(args.task_id)` was, so a shell caller that forgot to quote
         // still gets the text it typed.
         "complete" => cmd_complete(args.positional(0)),
-        "add" => cmd_add(&args.rest().join(" ")),
-        "search" => cmd_search(&args.rest().join(" ")),
-        "check" => cmd_check(),
-        "upcoming" => cmd_upcoming(args.positional_number(0, 7)),
-        "project" => cmd_project(args.positional(0)),
+        "add" => cmd_add(&args.rest().join(" "), args.value("project")),
+        "search" => cmd_search(&args.rest().join(" "), clock),
+        "check" => cmd_check(clock),
+        "upcoming" => cmd_upcoming(args.positional_number(0, 7), clock),
+        "project" => cmd_project(args.positional(0), clock),
         "projects" => cmd_projects(),
+        "reopen" => cmd_reopen(args.positional(0)),
+        // The words after the id, joined, so that `postpone <id> next week`
+        // reads as it is typed.
+        "postpone" => {
+            cmd_postpone(args.positional(0), &args.rest().get(1..).unwrap_or(&[]).join(" "), clock)
+        }
         other => emit::unknown_command(
             &args.program,
             other,
-            &["status", "complete", "check", "add", "search", "upcoming", "project", "projects"],
+            &[
+                "status", "complete", "check", "add", "search", "upcoming", "project", "projects",
+                "reopen", "postpone",
+            ],
         ),
     }
 }
@@ -1202,7 +1395,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use time::Month;
+    use time::{Month, Weekday};
 
     /// Every shape a request can fail in, once each.
     fn failures() -> Vec<ReqError> {
@@ -1228,7 +1421,7 @@ mod tests {
     #[test]
     fn the_fetch_asks_v1s_filter_in_v1s_spelling_a_page_of_200() {
         let mut asked = Vec::new();
-        let tasks = fetch_tasks_with(|path, params| {
+        let tasks = fetch_tasks_with(UtcOffset::UTC, |path, params| {
             asked.push((
                 path.to_string(),
                 params
@@ -1259,7 +1452,7 @@ mod tests {
         for failure in failures() {
             let mut asked = 0;
             let expected = format!("{failure:?}");
-            let got = fetch_tasks_with(|_, _| {
+            let got = fetch_tasks_with(UtcOffset::UTC, |_, _| {
                 asked += 1;
                 Err(match &failure {
                     ReqError::Http(c) => ReqError::Http(*c),
@@ -1298,18 +1491,42 @@ mod tests {
     /// for a second host anywhere in it. Comment lines are dropped first, as
     /// the tree's greps over code drop them, since the comments name rest/v2 to
     /// say why it is gone.
-    #[test]
-    fn the_code_names_one_todoist_host() {
-        let code: String = include_str!("jayos-todoist.rs")
+    /// This file with its comment lines dropped, as the tree's greps over code
+    /// drop them, since the comments name what the code must not.
+    fn code() -> String {
+        include_str!("jayos-todoist.rs")
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("\n")
+    }
+
+    #[test]
+    fn the_code_names_one_todoist_host() {
+        let code = code();
         // Spelt in two halves, so that this test is not the second host.
         let old_api = concat!("rest", "/v2");
         let host = concat!("https://", "api.todoist.com");
         assert!(!code.contains(old_api), "the code names {old_api}");
         assert_eq!(code.matches(host).count(), 1, "the code names {host} more than once");
+    }
+
+    /// `Clock` says why the offset is read before any request. No test here
+    /// can make ureq's resolver thread outlive a request on demand, so this
+    /// reads the code for the order instead: the offset is read in one
+    /// place, `Clock::read`, which is called in one place, the first line of
+    /// `main`, before the arguments are even parsed. Each name is spelt in
+    /// halves, so that this test is not a second reader.
+    #[test]
+    fn the_clock_is_read_once_before_any_request() {
+        let code = code();
+        let read = concat!("current_local", "_offset");
+        assert_eq!(code.matches(read).count(), 1, "{read} is called more than once");
+        let call = concat!("Clock::", "read()");
+        assert_eq!(code.matches(call).count(), 1, "{call} is called more than once");
+        let main = code.split(concat!("fn ", "main() -> ExitCode {")).nth(1).expect("a main");
+        let first = main.lines().map(str::trim).find(|line| !line.is_empty());
+        assert_eq!(first, Some(concat!("let clock = ", "Clock::", "read();")));
     }
 
     #[test]
@@ -1459,7 +1676,7 @@ mod tests {
             "description": "ignored",
             "project_id": "ignored",
         }]);
-        let tasks = normalise(task_array(&raw, &["results", "items"]));
+        let tasks = normalise(task_array(&raw, &["results", "items"]), UtcOffset::UTC);
         assert_eq!(
             tasks,
             vec![Task {
@@ -1481,7 +1698,7 @@ mod tests {
         // The older API sent ids as numbers, which is why the Python called
         // str() on this one field.
         let raw = serde_json::json!([{ "id": 8485093748u64, "content": "x" }]);
-        assert_eq!(normalise(task_array(&raw, &["results"]))[0].id, "8485093748");
+        assert_eq!(normalise(task_array(&raw, &["results"]), UtcOffset::UTC)[0].id, "8485093748");
     }
 
     #[test]
@@ -1492,7 +1709,7 @@ mod tests {
             serde_json::json!([{ "id": "1", "content": "x", "due": "2026-08-29" }]),
             serde_json::json!([{ "id": "1", "content": "x", "due": {} }]),
         ] {
-            let tasks = normalise(task_array(&raw, &["results"]));
+            let tasks = normalise(task_array(&raw, &["results"]), UtcOffset::UTC);
             assert_eq!(tasks[0].due, "", "{raw}");
         }
     }
@@ -1502,7 +1719,10 @@ mod tests {
         // Sliced only for the sort and the overdue test; the popup renders
         // whatever came back.
         let raw = serde_json::json!([{ "due": { "date": "2026-08-29T18:30:00" } }]);
-        assert_eq!(normalise(task_array(&raw, &["results"]))[0].due, "2026-08-29T18:30:00");
+        assert_eq!(
+            normalise(task_array(&raw, &["results"]), UtcOffset::UTC)[0].due,
+            "2026-08-29T18:30:00"
+        );
     }
 
     #[test]
@@ -1512,16 +1732,20 @@ mod tests {
             serde_json::json!([{ "id": "1", "priority": Value::Null }]),
             serde_json::json!([{ "id": "1", "priority": 0 }]),
         ] {
-            assert_eq!(normalise(task_array(&raw, &["results"]))[0].priority, 1, "{raw}");
+            assert_eq!(
+                normalise(task_array(&raw, &["results"]), UtcOffset::UTC)[0].priority,
+                1,
+                "{raw}"
+            );
         }
         let raw = serde_json::json!([{ "id": "1", "priority": "4" }]);
-        assert_eq!(normalise(task_array(&raw, &["results"]))[0].priority, 4);
+        assert_eq!(normalise(task_array(&raw, &["results"]), UtcOffset::UTC)[0].priority, 4);
     }
 
     #[test]
     fn a_non_object_in_the_array_is_skipped() {
         let raw = serde_json::json!([{ "id": "1" }, "nonsense", 42, Value::Null, { "id": "2" }]);
-        let tasks = normalise(task_array(&raw, &["results"]));
+        let tasks = normalise(task_array(&raw, &["results"]), UtcOffset::UTC);
         assert_eq!(tasks.len(), 2);
         assert_eq!(tasks[1].id, "2");
     }
@@ -1693,7 +1917,7 @@ mod tests {
             { "id": "3", "due": { "date": "2026-12-04", "is_recurring": "yes" } },
             { "id": "4" },
         ]);
-        let tasks = normalise_at(task_array(&raw, &["results"]), offset(10));
+        let tasks = normalise(task_array(&raw, &["results"]), offset(10));
         assert_eq!(
             tasks.iter().map(|t| t.recurring).collect::<Vec<_>>(),
             [true, false, false, false]
@@ -1707,7 +1931,7 @@ mod tests {
         // Due at half past eight this morning in Sydney: the UTC date is
         // yesterday's, and the task is not late.
         let raw = serde_json::json!([{ "id": "1", "due": { "date": "2026-07-03T22:30:00Z" } }]);
-        let tasks = normalise_at(task_array(&raw, &["results"]), offset(10));
+        let tasks = normalise(task_array(&raw, &["results"]), offset(10));
         assert!(!is_overdue(&tasks[0], date(2026, 7, 4)));
         assert!(is_overdue(&tasks[0], date(2026, 7, 5)));
     }
@@ -1719,7 +1943,8 @@ mod tests {
         assert_eq!(upcoming_query(1), "today");
         assert_eq!(upcoming_query(7), "today | next 7 days");
         let mut asked = Vec::new();
-        let _ = fetch_upcoming_with(date(2026, 12, 3), 3, |path, params| {
+        let clock = Clock { offset: UtcOffset::UTC, today: date(2026, 12, 3) };
+        let _ = fetch_upcoming_with(clock, 3, |path, params| {
             asked.push(format!("{path} {params:?}"));
             Ok(serde_json::json!({ "results": [] }))
         });
@@ -1753,7 +1978,7 @@ mod tests {
     #[test]
     fn a_project_is_asked_for_by_its_id_a_page_of_200() {
         let mut asked = Vec::new();
-        let _ = fetch_project_with("6Jf8VQXxpwv56VQ7", |path, params| {
+        let _ = fetch_project_with("6Jf8VQXxpwv56VQ7", UtcOffset::UTC, |path, params| {
             asked.push(format!("{path} {params:?}"));
             Ok(serde_json::json!({ "results": [] }))
         });
@@ -1797,6 +2022,85 @@ mod tests {
             serde_json::to_string(&Projects::default()).expect("a plain struct"),
             r#"{"configured":false,"projects":[],"error":""}"#
         );
+    }
+
+    // ── reopen and postpone ──────────────────────────────────────────────────
+
+    #[test]
+    fn a_task_id_is_letters_digits_and_dashes() {
+        for id in ["6X7rM8997g3RQmvh", "8485093748", "a_b-c"] {
+            assert!(task_id_ok(id), "{id}");
+        }
+        for id in ["", "../projects", "6X7/close", "6X7?x=1", "6X7 8", "6X7#", "tâche"] {
+            assert!(!task_id_ok(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn postpone_reads_tomorrow_next_week_and_a_date() {
+        // 2026-12-03 is a Thursday.
+        let today = date(2026, 12, 3);
+        assert_eq!(today.weekday(), Weekday::Thursday);
+        assert_eq!(postpone_date("tomorrow", today), Some(date(2026, 12, 4)));
+        assert_eq!(postpone_date(" Tomorrow ", today), Some(date(2026, 12, 4)));
+        assert_eq!(postpone_date("next week", today), Some(date(2026, 12, 7)));
+        assert_eq!(postpone_date("NEXT   week", today), Some(date(2026, 12, 7)));
+        assert_eq!(postpone_date("2026-12-25", today), Some(date(2026, 12, 25)));
+        // Today is a day a task can be moved to; yesterday is not.
+        assert_eq!(postpone_date("2026-12-03", today), Some(today));
+        for when in ["2026-12-02", "", "someday", "next month", "2026-12-32", "2026-12-25T10:00:00"]
+        {
+            assert_eq!(postpone_date(when, today), None, "{when}");
+        }
+    }
+
+    #[test]
+    fn next_week_is_the_monday_after_today_whatever_today_is() {
+        for day in 7..=13 {
+            let today = date(2026, 12, day);
+            let monday = postpone_date("next week", today).expect("a day");
+            assert_eq!(monday.weekday(), Weekday::Monday, "from {today}");
+            assert!(monday > today && monday <= today + time::Duration::days(7), "from {today}");
+        }
+    }
+
+    #[test]
+    fn postponing_writes_the_day_and_keeps_a_floating_time() {
+        let target = date(2026, 12, 4);
+        let body = |task: Value| postpone_body(&task, target);
+        assert_eq!(
+            body(serde_json::json!({ "id": "1" })),
+            Ok(serde_json::json!({ "due_date": "2026-12-04" }))
+        );
+        assert_eq!(
+            body(serde_json::json!({ "due": { "date": "2026-12-01", "is_recurring": false } })),
+            Ok(serde_json::json!({ "due_date": "2026-12-04" }))
+        );
+        assert_eq!(
+            body(
+                serde_json::json!({ "due": { "date": "2026-12-01T09:30:00", "is_recurring": false } })
+            ),
+            Ok(serde_json::json!({ "due_string": "2026-12-04 09:30", "due_lang": "en" }))
+        );
+    }
+
+    #[test]
+    fn postponing_refuses_a_repeating_task_and_a_fixed_time() {
+        let target = date(2026, 12, 4);
+        let repeating =
+            serde_json::json!({ "due": { "date": "2026-12-01", "is_recurring": true } });
+        assert!(postpone_body(&repeating, target).is_err_and(|why| why.contains("repeating")));
+        let fixed = serde_json::json!({ "due": { "date": "2026-12-01T22:30:00Z", "timezone": "Europe/Madrid" } });
+        assert!(postpone_body(&fixed, target).is_err_and(|why| why.contains("time zone")));
+    }
+
+    #[test]
+    fn a_project_named_in_the_text_is_quick_adds_to_read() {
+        assert!(names_a_project("buy milk #Shopping"));
+        assert!(names_a_project("#Home fix the gate"));
+        assert!(!names_a_project("buy milk"));
+        assert!(!names_a_project("ticket # 4"));
+        assert!(!names_a_project("C#"));
     }
 
     // ── quick add ────────────────────────────────────────────────────────────

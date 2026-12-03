@@ -9,13 +9,15 @@
 # and the lines above say which file. 2: could not run -- a source this reads
 # is missing -- which is not the same answer as "current".
 #
-# Seven files are made here, from the code and never by hand: a contract
+# Eight files are made here, from the code and never by hand: a contract
 # written by hand beside the code would be a second description of it, and
 # the two would drift. verbs.txt from the dispatch in main(); status-keys.txt
 # and task-keys.txt from the fields of the two structs `status` prints, which
 # `upcoming` and `project` print too, and whose task every verb that lists
 # tasks prints; projects-keys.txt and project-keys.txt from the two structs
-# `projects` prints; runtime.txt from what the program reads -- the
+# `projects` prints; reply-keys.txt from the envelope src/support/emit.rs
+# prints for the verbs that change something; runtime.txt from what the
+# program reads -- the
 # environment's overrides, the token file under the config root and the
 # settings key; and steps.txt from packaging/steps.sh's dispatch.
 #
@@ -31,10 +33,11 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MAIN="$ROOT/src/bin/jayos-todoist.rs"
+EMIT="$ROOT/src/support/emit.rs"
 STEPS="$ROOT/packaging/steps.sh"
 OUT="$ROOT/contract"
 
-for f in "$MAIN" "$STEPS"; do
+for f in "$MAIN" "$EMIT" "$STEPS"; do
     [[ -r "$f" ]] || { echo "contract not exercised: cannot read ${f#"$ROOT"/}" >&2; exit 2; }
 done
 
@@ -76,6 +79,14 @@ fields() { # fields <file> <opening line pattern>
             print s } }'
 }
 
+# The keys of the envelope `complete`, `add`, `reopen` and `postpone` print,
+# from the three functions of emit.rs that print it, in the order they first
+# name each.
+replies() { # replies <emit.rs>
+    code "$1" | awk '/^pub fn (failure|success|success_with)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
+        | grep -oE '"[a-z_]+": ' | tr -d '": ' | awk '!seen[$0]++'
+}
+
 # What the program reads, in the order the code names it: each environment
 # override, the token file under the config root, and the settings key.
 runtime() { # runtime <file>
@@ -87,7 +98,7 @@ runtime() { # runtime <file>
 }
 
 generate() { # generate <dir>
-    local dir=$1 verbs status task projects project reads steps
+    local dir=$1 verbs status task projects project replies reads steps
     verbs=$(dispatch "$MAIN")
     [[ -n "$verbs" ]] || die "read no verbs from src/bin/jayos-todoist.rs's main()"
     status=$(fields "$MAIN" '^struct Status \\{')
@@ -98,6 +109,8 @@ generate() { # generate <dir>
     [[ -n "$projects" ]] || die "read no fields from Projects in src/bin/jayos-todoist.rs"
     project=$(fields "$MAIN" '^struct Project \\{')
     [[ -n "$project" ]] || die "read no fields from Project in src/bin/jayos-todoist.rs"
+    replies=$(replies "$EMIT")
+    [[ -n "$replies" ]] || die "read no keys from src/support/emit.rs's envelope"
     reads=$(runtime "$MAIN")
     grep -q '^reads \$CONFIG/' <<<"$reads" || die "read no token file from src/bin/jayos-todoist.rs"
     grep -q '^reads \$SETTINGS ' <<<"$reads" || die "read no settings key from src/bin/jayos-todoist.rs"
@@ -119,6 +132,9 @@ generate() { # generate <dir>
     { header "The keys of each project in \`jayos-todoist projects\`'s list, in the order it prints them." \
           "the fields of Project in src/bin/jayos-todoist.rs"
       printf '%s\n' "$project"; } > "$dir/project-keys.txt"
+    { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say." \
+          "success, success_with and failure in src/support/emit.rs"
+      printf '%s\n' "$replies"; } > "$dir/reply-keys.txt"
     { header "What jayos-todoist reads, one a line as <kind> <what>: env, an override it honours; reads, a file, or a key of one." \
           "src/bin/jayos-todoist.rs"
       printf '%s\n' "# \$CONFIG is \$XDG_CONFIG_HOME, or ~/.config; \$SETTINGS is the shell's settings.json, where JayOS's"
@@ -139,7 +155,7 @@ generate "$WORK/new"
 
 if [[ "${1:-}" == --write ]]; then
     cp "$WORK/new"/*.txt "$OUT/" || die "could not write contract/"
-    echo "  contract/: verbs.txt, status-keys.txt, task-keys.txt, projects-keys.txt, project-keys.txt, runtime.txt and steps.txt rewritten"
+    echo "  contract/: verbs.txt, status-keys.txt, task-keys.txt, projects-keys.txt, project-keys.txt, reply-keys.txt, runtime.txt and steps.txt rewritten"
     exit 0
 fi
 [[ -z "${1:-}" ]] || { echo "usage: tools/contract.sh [--write]" >&2; exit 2; }

@@ -8,3 +8,5 @@ check
 upcoming
 project
 projects
+reopen
+postpone

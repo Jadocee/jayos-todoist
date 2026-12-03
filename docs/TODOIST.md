@@ -14,12 +14,14 @@ program's code, read and not run.
 |---|---|---|
 | `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error}` |
 | `complete <id>` | `POST /api/v1/tasks/<id>/close` | `{"ok": true}`, or `{"ok": false, "error": ...}` and exit 1 |
-| `add <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}` | the same envelope |
+| `add [--project=<id>] <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}`, then `POST /api/v1/tasks/<new id>/move` with `{"project_id": ...}` where the text names no project | the same envelope, and `message` where the move did not happen |
 | `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
 | `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
 | `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
 | `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |
 | `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error}` |
+| `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
+| `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date | the same envelope |
 
 `contract/verbs.txt` lists them, made from the dispatch in `main()`, and
 `contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
@@ -49,6 +51,22 @@ keeps exactly the window by each task's `day`, whatever the filter's edges.
 **Run**: the unit tests of the window and the stand-in's cases over a week
 with a task on each edge. **Read**: that Todoist reads `next N days`, from
 its help on filters, which the reference links to and does not reproduce.
+
+**The clock is read once, before any request.** `day`, `time`, today and
+the overdue count all come from the local offset, which time 0.3.55 refuses
+to read while the process has a second thread (`src/sys/refresh_tz/unix.rs`,
+since that thread could be changing `TZ`). ureq 3.5.2 looks a host name up
+on a thread of its own whenever a request has a deadline
+(`src/unversioned/resolver.rs`, `resolve_async`), every request here has
+one, and a lookup that outlived its deadline leaves the thread running. So
+`main` reads the clock before it parses its arguments, and everything after
+is handed that reading; read after a request, the offset fell back to UTC
+whenever the thread was still alive, and a morning in Sydney counted
+yesterday's tasks as due today. **Run**: a unit test that reads `main()` for
+the order and the code for a second read, and the stand-in's case through
+`localhost`, a name that is looked up on that thread. **Read**: the thread,
+and time's refusal while it lives, from the two crates' sources; no test
+here makes the thread outlive a request, so the race itself has not run.
 
 **`project` is every task still open in one project**, dated or not, sorted
 and counted as `status` is and cut to fifty. `projects` lists the account's
@@ -82,6 +100,43 @@ in the view the shell shows. Todoist's own Quick Add parser does the rest:
 `p1`, `#Project`, `@label` and natural-language dates are parsed by the
 server, as typing them into Todoist would. **Run**: the unit tests of the
 hint. **Read**: what Quick Add parses, from the API reference's *Quick Add*.
+
+**A close can be undone, and a task moved to another day.** `reopen` opens a
+closed task again, which is what the popup's Undo runs in the seconds after
+a close. A repeating task is not closed by a close but moved to its next
+date, which a reopen does not move back, so the popup offers no Undo for one
+and reads `recurring` to know. `postpone` takes `tomorrow`; `next week`, the
+Monday after today, as Todoist's own scheduler means it; or a date,
+`YYYY-MM-DD`, today or later. It reads the task first: one due on a day, or
+with no date, is given the new day as `due_date`, and one due at a floating
+time is given the new day at the same time, as `due_string`
+`YYYY-MM-DD HH:MM` with `due_lang` `en`, which is how Todoist writes a
+floating time in its own `due.string`. A repeating task is refused, since
+the reference says a date set from a date "does not allow you to create
+recurring due dates", so the new day would end the repetition; so is a time
+fixed to a zone, an instant this program would have to move in a zone it
+does not know. Both are left to Todoist. **Run**: the unit tests of each
+word and each shape, and the stand-in's cases of every one, which hold what
+is read, what is written and that a refusal writes nothing. **Read**: that
+Todoist parses the `due_string` as a floating time, from the reference's
+*Due dates*.
+
+**An id is letters, digits, `_` and `-`.** A task's id goes into the
+request's path, so `complete`, `reopen` and `postpone` refuse one with a `/`,
+a `?` or anything else before anything is sent: `../projects` would
+otherwise ask Todoist for another path, with the token. **Run**: the unit
+test, and the stand-in's cases, which hold that nothing is sent.
+
+**A default project.** `add --project=<id>` is the shell's default project
+for quick add. Quick Add takes no project but the one the text names, so a
+task whose text names none, no word that starts with `#`, is added and then
+moved there, unless it landed there already. A move that fails leaves the
+task added, in the Inbox, and says so in `message` with `ok` still `true`: a
+caller that read a failure as no task, and added again, would make two.
+Without `--project`, the answer to the add is not read, as before. **Run**:
+the stand-in's cases of each. **Read**: that Quick Add takes no project
+field, and that its answer is the new task, from the reference's *Quick
+Add* and *Move Task*.
 
 ## The token
 

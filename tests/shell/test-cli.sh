@@ -100,6 +100,12 @@ check "complete fails with the reason in the envelope" '1|false|no token configu
 ST=$(run add buy milk)
 check "and so does add" '1|false|no token configured' \
     "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+ST=$(run reopen 6X7rM8997g3RQmvh)
+check "and reopen" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+ST=$(run postpone 6X7rM8997g3RQmvh tomorrow)
+check "and postpone" '1|false|no token configured' \
+    "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
 
 # The settings key, in each shape that means "not configured": a null, a
 # false, an empty string, spaces, and a zero, which the Python read as falsy.
@@ -131,7 +137,7 @@ check "an unknown verb exits 2, the status for a command that ran nothing" 2 "$S
 check "with an envelope on stdout that says which" "false|unknown command: frobnicate" \
     "$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
 check "and the verbs it has on stderr" "1" \
-    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects' "$WORK/err")"
+    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone' "$WORK/err")"
 
 echo
 echo "stdout is only ever the answer"
@@ -139,7 +145,8 @@ echo "stdout is only ever the answer"
 # and nothing else, with no token: a diagnostic on stdout is a widget that
 # draws nothing.
 printf '{}\n' > "$SETTINGS"
-for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects"; do
+for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects" \
+    "reopen 1" "postpone 1 tomorrow" "postpone 1"; do
     # shellcheck disable=SC2086
     run $args >/dev/null
     check "$args prints exactly one JSON document" "1" "$(jq -s 'length' "$WORK/out" 2>/dev/null || echo none)"

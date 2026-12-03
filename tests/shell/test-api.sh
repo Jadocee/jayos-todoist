@@ -185,6 +185,19 @@ check "a fixed one falls on the day ten hours ahead of UTC says, not overdue" "$
     "$(out '.tasks[] | select(.id == "b") | .day')|$(out '.tasks[] | select(.id == "b") | .time')|$(out .overdue)"
 check "and one that repeats says so, with no time" "true||false" \
     "$(out '.tasks[] | select(.id == "c") | .recurring')|$(out '.tasks[] | select(.id == "c") | .time')|$(out '.tasks[] | select(.id == "a") | .recurring')"
+# Through a host name, which ureq looks up on a thread of its own: the clock
+# is read before the request, so the thread cannot be alive when it is. A
+# pass here does not prove the order -- the thread is usually gone by the
+# time the answer is read -- and the unit test that reads main() is what
+# holds it; this holds that the name's path reads the same clock.
+API_SAVED=$API
+API="http://localhost:$PORT/api/v1"
+EXTRA=(TZ=XXX-10)
+ST=$(run status)
+EXTRA=()
+API=$API_SAVED
+check "the same, through localhost's name" "$AHEAD_TODAY|08:30|0" \
+    "$(out '.tasks[] | select(.id == "b") | .day')|$(out '.tasks[] | select(.id == "b") | .time')|$(out .overdue)"
 
 echo
 echo "status: each way a request fails"
@@ -314,6 +327,83 @@ check "a refused close exits 1 and says so, and no more" "1|false|could not clos
 check "  with the token nowhere" " nowhere" "$(leaked)"
 
 echo
+echo "reopen: the popup's undo"
+scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/reopen": [{"status": 204}]}'
+ST=$(run reopen 6X7rM8997g3RQmvh)
+check "a reopen is one POST to the task's reopen, with no body" \
+    "0|true|1|POST|/api/v1/tasks/6X7rM8997g3RQmvh/reopen|null|Bearer $TOKEN" \
+    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first .path)|$(first .body)|$(first '.headers.authorization')"
+scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/reopen": [{"status": 404, "body": {"error": "Task not found"}}]}'
+ST=$(run reopen 6X7rM8997g3RQmvh)
+check "a refused reopen exits 1 and says so" "1|false|could not reopen the task" "$ST|$(out .ok)|$(out .error)"
+for verb in complete reopen; do
+    for id in "../projects" "6X7/close" "6X7?query=x"; do
+        ST=$(run "$verb" "$id")
+        check "$verb $id: refused, nothing sent" "1|false|0" "$ST|$(out .ok)|$(asked)"
+    done
+done
+
+echo
+echo "postpone"
+DAY_TASK='{"id": "t1", "content": "renew the lease", "priority": 1,
+           "due": {"date": "'"$TODAY"'", "string": "today", "is_recurring": false, "timezone": null}}'
+both() { # both <task json> -- the read answers with it, the update with 200
+    jq -nc --argjson t "$1" '{"GET /api/v1/tasks/t1": [{status: 200, body: $t}],
+                              "POST /api/v1/tasks/t1": [{status: 200, body: $t}]}'
+}
+second() { jq -r -s ".[1]$1" "$WORK/requests.jsonl"; }
+scenario "$(both "$DAY_TASK")"
+ST=$(run postpone t1 tomorrow)
+check "postpone reads the task, then updates it: two requests" "0|true|2|GET /api/v1/tasks/t1|POST /api/v1/tasks/t1" \
+    "$ST|$(out .ok)|$(asked)|$(first .method) $(first .path)|$(second .method) $(second .path)"
+check "a task due on a day is given tomorrow's date, and nothing else" "{\"due_date\":\"$TOMORROW\"}" \
+    "$(second '.body | tojson')"
+run postpone t1 next week >/dev/null
+check "next week is the Monday after today" "$(date -u -d 'next monday' +%F)" "$(second .body.due_date)"
+LATER=$(date -u -d '+10 days' +%F)
+run postpone t1 "$LATER" >/dev/null
+check "a date is that date" "$LATER" "$(second .body.due_date)"
+run postpone t1 "$TODAY" >/dev/null
+check "today is a date it can be moved to" "$TODAY" "$(second .body.due_date)"
+FLOATING='{"id": "t1", "content": "standup", "priority": 1,
+           "due": {"date": "'"$TODAY"'T09:30:00", "string": "today at 9:30", "is_recurring": false, "timezone": null}}'
+scenario "$(both "$FLOATING")"
+run postpone t1 tomorrow >/dev/null
+check "one at a floating time keeps its time, written as Todoist writes one, read in English" \
+    "{\"due_lang\":\"en\",\"due_string\":\"$TOMORROW 09:30\"}" "$(second '.body | to_entries | sort_by(.key) | from_entries | tojson')"
+scenario "$(both '{"id": "t1", "content": "someday", "priority": 1, "due": null}')"
+run postpone t1 tomorrow >/dev/null
+check "one with no date is given the day" "$TOMORROW" "$(second .body.due_date)"
+REPEATING='{"id": "t1", "content": "water the plants", "priority": 1,
+            "due": {"date": "'"$TODAY"'", "string": "every day", "is_recurring": true, "timezone": null}}'
+scenario "$(both "$REPEATING")"
+ST=$(run postpone t1 tomorrow)
+check "a repeating task is refused after the read, with nothing written" "1|false|1|GET" \
+    "$ST|$(out .ok)|$(asked)|$(first .method)"
+check "  saying why" "1" "$(out .error | grep -c 'repeating')"
+FIXED='{"id": "t1", "content": "call Madrid", "priority": 1,
+        "due": {"date": "'"$TODAY"'T13:00:00Z", "string": "today at 2pm", "is_recurring": false, "timezone": "Europe/Madrid"}}'
+scenario "$(both "$FIXED")"
+ST=$(run postpone t1 tomorrow)
+check "so is one fixed to a time zone" "1|false|1|1" "$ST|$(out .ok)|$(asked)|$(out .error | grep -c 'time zone')"
+scenario "$(both "$DAY_TASK")"
+for when in "$YESTERDAY" someday "" "next month" "$TODAY"T10:00:00; do
+    ST=$(run postpone t1 $when)
+    check "postpone t1 '$when': refused before anything is sent" "1|false|0" "$ST|$(out .ok)|$(asked)"
+done
+ST=$(run postpone ../projects tomorrow)
+check "and so is an id that is not one" "1|false|0" "$ST|$(out .ok)|$(asked)"
+scenario '{"GET /api/v1/tasks/t1": [{"status": 404, "body": {"error": "Task not found"}}]}'
+ST=$(run postpone t1 tomorrow)
+check "a task Todoist does not have: one read, and why" "1|could not read the task: http 404|1" \
+    "$ST|$(out .error)|$(asked)"
+scenario "$(jq -nc --argjson t "$DAY_TASK" '{"GET /api/v1/tasks/t1": [{status: 200, body: $t}],
+                                            "POST /api/v1/tasks/t1": [{status: 500, body: {}}]}')"
+ST=$(run postpone t1 tomorrow)
+check "an update refused says so" "1|could not postpone the task: http 500|2" "$ST|$(out .error)|$(asked)"
+check "  with the token nowhere" " nowhere" "$(leaked)"
+
+echo
 echo "add"
 scenario '{"POST /api/v1/tasks/quick": [{"status": 200, "body": {"id": "n1", "content": "buy milk"}}]}'
 ST=$(run add buy milk)
@@ -328,6 +418,35 @@ for c in "401|unauthorised" "500|http 500"; do
     check "a ${c%%|*} from Quick Add exits 1 with the reason" "1|false|could not add the task: ${c#*|}" \
         "$ST|$(out .ok)|$(out .error)"
 done
+QUICK='{"id": "n1", "content": "buy milk", "project_id": "inbox0"}'
+scenario "$(jq -nc --argjson t "$QUICK" '{"POST /api/v1/tasks/quick": [{status: 200, body: $t}],
+                                        "POST /api/v1/tasks/n1/move": [{status: 200, body: $t}]}')"
+ST=$(run add --project=p1 buy milk)
+check "with a default project, the new task is moved there: two requests" \
+    "0|true|2|POST /api/v1/tasks/n1/move|{\"project_id\":\"p1\"}" \
+    "$ST|$(out .ok)|$(asked)|$(second .method) $(second .path)|$(second '.body | tojson')"
+check "  the text sent to Quick Add as before" "buy milk today" "$(first .body.text)"
+run add --project=p1 buy milk '#Shopping' >/dev/null
+check "text that names a project is Quick Add's to place: one request" "1|buy milk #Shopping today" \
+    "$(asked)|$(first .body.text)"
+run add --project=inbox0 buy milk >/dev/null
+check "a task already in the default project is not moved" "1" "$(asked)"
+run add --project= buy milk >/dev/null
+check "an empty default project is none" "1" "$(asked)"
+scenario "$(jq -nc --argjson t "$QUICK" '{"POST /api/v1/tasks/quick": [{status: 200, body: $t}],
+                                        "POST /api/v1/tasks/n1/move": [{status: 500, body: {}}]}')"
+ST=$(run add --project=p1 buy milk)
+check "a move that fails leaves the task added, ok, saying where it is" \
+    "0|true|2|added to the Inbox: it could not be moved to the default project" \
+    "$ST|$(out .ok)|$(asked)|$(out .message)"
+scenario '{"POST /api/v1/tasks/quick": [{"status": 200, "raw": "not json"}]}'
+ST=$(run add --project=p1 buy milk)
+check "and an answer that names no task is added, unmoved, said" \
+    "0|true|1|added to the Inbox: Todoist did not say which task to move" \
+    "$ST|$(out .ok)|$(asked)|$(out .message)"
+scenario '{"POST /api/v1/tasks/quick": [{"status": 200, "raw": "not json"}]}'
+ST=$(run add buy milk)
+check "with no default project the answer is not read, as before" "0|true|1" "$ST|$(out .ok)|$(asked)"
 
 echo
 echo "check, which a person reads"
