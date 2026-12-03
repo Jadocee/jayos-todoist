@@ -1,0 +1,50 @@
+[package]
+name = "jayos-todoist"
+description = "Todoist for the JayOS shell: the tasks due, quick add, and closing a task, from the command the shell runs"
+# VERSION, written out; tests/shell/test-packaging.sh holds this, VERSION and
+# packaging/arch/PKGBUILD's pkgver to each other.
+version = "1.0.0"
+edition = "2021"
+# The highest floor any dependency declares at its newest release, which is
+# what sets it: time 0.3.55's 1.88, then ureq 3.5's 1.85. jayos-moonlander's
+# floor is 1.85, and here it would have "3" below hold time back to an older
+# release: the MSRV-aware resolver picks the newest version of each
+# dependency whose floor is not above this one, so a floor below the newest
+# releases' is a lock of older ones. The same resolver is why a dependency
+# whose next release raises its floor cannot break the build `--locked`
+# promises. Arch's rust and the rustup toolchain JayOS's bootstrap selects are
+# both above it, and JayOS's workspace, which built this before the move,
+# was at 1.89.
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/Jadocee/jayos-todoist"
+resolver = "3"
+
+# Each at its newest release when the command moved here. libc for `paths`,
+# whose runtime directory is logind's /run/user/<euid>; ureq with rustls and
+# gzip and no default features, as JayOS's workspace had it, so the client is
+# Rust throughout and links no TLS library -- packaging/steps.sh's check holds
+# the release binary to linking nothing depends= does not install; time for
+# today's date in the local zone, which is all `local-offset` brings.
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+libc = "0.2.191"
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
+time = { version = "0.3.55", features = ["local-offset"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# JayOS's release profile when this lived there: fat LTO, one codegen unit and
+# panic = "abort", for a command the shell runs once a question and whose
+# reason to be Rust was starting fast.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,33 @@
+# The contract with JayOS
+
+JayOS's shell runs this package's command from `/usr/bin`: its top bar polls
+`jayos-todoist status` for the count beside the icon, its Todoist popup lists
+and closes tasks through it, its launcher searches and adds through it, and
+its control room's Todoist page and doctor ask it whether the token works. It
+builds this package with a recipe of its own, from another repository. These
+files are what the two sides agree on, in a form each side can test against
+without the other's code. JayOS vendors a copy of this directory, records the
+release it came from and each file's sha256, and holds its side to the copy --
+a release's copy, since JayOS builds the release its recipe pins and vendors
+the same one (`docs/RELEASES.md`).
+
+| File | What it is | Made by |
+|---|---|---|
+| `VERSION` | The schema of the files below: 1. A reader refuses a newer one. | hand |
+| `verbs.txt` | The verbs of `jayos-todoist`, in its dispatch's order. JayOS may run these and no others. | generated |
+| `status-keys.txt` | The keys of the object `status` prints. JayOS may read these and no others. | generated |
+| `task-keys.txt` | The keys of each task, in `status`'s `tasks` and in every list of tasks a verb prints. JayOS may read these and no others. | generated |
+| `runtime.txt` | What the command reads: the token file, the settings key, and the overrides of both. JayOS's Todoist page and setup write the two, and its doctor reads them. | generated |
+| `steps.txt` | The verbs of `packaging/steps.sh` and their arguments: everything JayOS's recipe calls. | generated |
+| `files.txt` | Every path the package installs, relative to `/`. JayOS reads it for where the command is; `tests/shell/test-packaging.sh` holds `steps.sh package` to it exactly, both ways. | hand |
+
+The generated files are made by `tools/contract.sh`, which reads the code
+rather than describing it, and which fails when any of them differs from
+what the code now says (`tools/check.sh` runs it). After an intended change:
+
+    tools/contract.sh --write
+
+then commit the result, make a release, and pin it in JayOS
+(`tools/package-release.sh jayos-todoist <version>` there).
+
+The `.txt` files carry a header of `#` lines; a reader skips them.

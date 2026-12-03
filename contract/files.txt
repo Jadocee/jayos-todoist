@@ -1,0 +1,15 @@
+# Every path the jayos-todoist package installs, relative to /, one a line.
+# Written by hand: the package's promise of where things are, which JayOS
+# reads to find its command. A test, tests/shell/test-packaging.sh, runs
+# packaging/steps.sh's package verb and holds what it installs to this list
+# exactly, both ways.
+usr/bin/jayos-todoist
+usr/share/jayos-todoist/contract/README.md
+usr/share/jayos-todoist/contract/VERSION
+usr/share/jayos-todoist/contract/files.txt
+usr/share/jayos-todoist/contract/runtime.txt
+usr/share/jayos-todoist/contract/status-keys.txt
+usr/share/jayos-todoist/contract/steps.txt
+usr/share/jayos-todoist/contract/task-keys.txt
+usr/share/jayos-todoist/contract/verbs.txt
+usr/share/licenses/jayos-todoist/LICENSE
