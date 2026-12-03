@@ -22,6 +22,7 @@ program's code, read and not run.
 | `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error, stale, cached_at}` |
 | `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
 | `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date | the same envelope |
+| `due-soon [minutes]` | `GET /api/v1/tasks/filter?query=today \| tomorrow&lang=en&limit=200` | what `status` prints, of the tasks due at a time in the next minutes not named before |
 
 `contract/verbs.txt` lists them, made from the dispatch in `main()`, and
 `contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
@@ -139,6 +140,25 @@ the stand-in's cases of each. **Read**: that Quick Add takes no project
 field, and that its answer is the new task, from the reference's *Quick
 Add* and *Move Task*.
 
+**`due-soon` names each task once, a lead ahead of its time.** It is the
+shell's reminders: run once a minute while they are on, with the lead the
+person chose, ten minutes where none is given and a day at most, it prints
+the tasks due at a time from now to the lead's end, the earliest first, and
+the shell raises a notification for each. A task due on a day and not at a
+time is never named, having no moment to be ahead of. `reminded.json`, in the
+cache directory below and 0600 as everything there is, records each task
+named with its `due`, so the next minute's run leaves it out, and a task
+moved to another time is named again, for that one; a record more than a
+day past its time is dropped as the next is made. Where the record cannot
+be kept, nothing is named and `error` is `"no record"`, since naming the
+tasks without it would name them every minute until they were due. A
+failure names nothing and serves nothing kept, since a reminder from an old
+answer could be of a task already done. **Run**: the unit tests of the
+window and the moment, and `tests/shell/test-api.sh` over the window's ends,
+a day's task, a time fixed to a zone and one floating on a clock ten hours
+ahead, a second run, a moved task, the record's pruning and its mode, a lead
+past a day, a failure, and a record that cannot be kept.
+
 ## Offline
 
 **The last good answer is kept, and shown marked.** Each answer `status`,
@@ -146,7 +166,8 @@ Add* and *Move Task*.
 printed, with `cached_at`, the moment it was read, under
 `$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/` where that is
 unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
-`project-<id>.json` and `projects.json`, each 0600 in a directory of 0700.
+`project-<id>.json` and `projects.json`, each 0600 in a directory of 0700,
+which holds `due-soon`'s record beside them.
 Where Todoist cannot be asked -- nothing answers, an answer is cut short or
 is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
 5xx -- the view prints that answer again with `stale` true, `cached_at`

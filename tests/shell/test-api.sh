@@ -611,6 +611,77 @@ check "a relative XDG_CACHE_HOME is none: ~/.cache is used, and nothing made bes
 forget
 
 echo
+echo "due-soon: each task once, a lead ahead of its time"
+forget
+# A floating time, a while from now, to the minute: TZ=UTC is the clock here.
+at() { date -u -d "$1" +%FT%H:%M:00; }
+fixed() { # fixed <id> <content> <while from now> -- a time fixed to a zone, sent in UTC
+    jq -nc --arg id "$1" --arg c "$2" --arg d "$(date -u -d "$3" +%FT%H:%M:00Z)" \
+        '{id: $id, content: $c, priority: 4, url: ("https://app.todoist.com/app/task/" + $id),
+          due: {date: $d, string: "at a time", is_recurring: false, timezone: "Europe/Madrid"}}'
+}
+SOON=$(jq -nc --argjson a "$(task d1 'standup' 1 "$(at '+5 min')")" \
+    --argjson b "$(task d2 'later on' 1 "$(at '+40 min')")" \
+    --argjson c "$(task d3 'all day' 4 "$TODAY")" \
+    --argjson d "$(task d4 'just gone' 4 "$(at '-2 min')")" \
+    --argjson e "$(fixed d5 'call Madrid' '+8 min')" \
+    --argjson f "$(task d6 'no date' 4 "")" '[$a, $b, $c, $d, $e, $f]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $SOON}")"
+ST=$(run due-soon 10)
+check "due-soon 10 asks for today and tomorrow, a page of 200" "0|1|today | tomorrow|en|200" \
+    "$ST|$(asked)|$(first '.query.query[0]')|$(first '.query.lang[0]')|$(first '.query.limit[0]')"
+check "  and names the tasks due at a time in the next ten minutes, earliest first" "d1 d5|2|0" \
+    "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
+check "  in status's shape, read now" "configured,count,overdue,tasks,error,stale,cached_at|true|false" \
+    "$(out 'keys_unsorted | join(",")')|$(out .configured)|$(out .stale)"
+check "  with each task's time on this machine's clock" "$(date -u -d '+8 min' +%H:%M)" \
+    "$(out '.tasks[] | select(.id == "d5") | .time')"
+ST=$(run due-soon 10)
+check "the next minute's run names neither again" "0|0|" "$ST|$(out .count)|$(out '[.tasks[].id] | join(" ")')"
+check "  the record is 0600, with nothing of the token" "600|" \
+    "$(stat -c %a "$KEPT/reminded.json" 2>&1)|$(grep -lF "${TOKEN#stand-in-token-}" "$KEPT/reminded.json")"
+ST=$(run due-soon 60)
+check "a longer lead names the one further off, and only it" "0|d2" "$ST|$(out '[.tasks[].id] | join(" ")')"
+MOVED=$(jq -c --arg d "$(at '+7 min')" 'map(if .id == "d1" then .due.date = $d else . end)' <<<"$SOON")
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $MOVED}")"
+ST=$(run due-soon 10)
+check "a task moved to another time is named again, for it" "0|d1" "$ST|$(out '[.tasks[].id] | join(" ")')"
+jq -c '. + [{"id": "old", "due": "2020-01-01T09:00:00", "at": 1577869200}]' "$KEPT/reminded.json" \
+    > "$WORK/reminded.next" && mv "$WORK/reminded.next" "$KEPT/reminded.json"
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": [$(task d7 'new' 1 "$(at '+3 min')")]}")"
+run due-soon 10 >/dev/null
+check "a record more than a day past its time is dropped as the next is made" "d7|false" \
+    "$(out '[.tasks[].id] | join(" ")')|$(jq -r 'any(.[]; .id == "old")' "$KEPT/reminded.json")"
+LATE=$(jq -nc --argjson a "$(task e1 'in a day less a minute' 1 "$(at '+1439 min')")" \
+    --argjson b "$(task e2 'in a day and an hour' 1 "$(at '+1500 min')")" '[$a, $b]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $LATE}")"
+ST=$(run due-soon 100000)
+check "a lead is a day at most" "0|e1" "$ST|$(out '[.tasks[].id] | join(" ")')"
+LOCAL=$(jq -nc --argjson a "$(task f1 'floating, here' 1 "$(TZ=XXX-10 date -d '+4 min' +%FT%H:%M:00)")" \
+    --argjson b "$(fixed f2 'fixed, anywhere' '+6 min')" '[$a, $b]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $LOCAL}")"
+EXTRA=(TZ=XXX-10)
+ST=$(run due-soon 10)
+EXTRA=()
+check "on a clock ten hours ahead: a floating time as written, a fixed one at its instant" "0|f1 f2" \
+    "$ST|$(out '[.tasks[].id] | join(" ")')"
+for c in "500|http 500" "401|unauthorised"; do
+    scenario "$(answer 'GET /api/v1/tasks/filter' "${c%%|*}" '{}')"
+    ST=$(run due-soon 10)
+    check "a ${c%%|*} names nothing, says why, and serves nothing kept" "0|true|${c#*|}|false|0" \
+        "$ST|$(out .configured)|$(out .error)|$(out .stale)|$(out .count)"
+done
+forget
+mkdir -p "$WORK/elsewhere-dir"
+ln -s "$WORK/elsewhere-dir" "$KEPT"
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $SOON}")"
+ST=$(run due-soon 10)
+check "where no record can be kept, nothing is named, and error says so" "0|no record|0|0" \
+    "$ST|$(out .error)|$(out .count)|$(find "$WORK/elsewhere-dir" -type f | wc -l)"
+rm -f "$KEPT"
+forget
+
+echo
 echo "JAYOS_TODOIST_API: this machine, or nothing"
 scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
 for value in "http://127.0.0.1:$PORT@127.0.0.1:$PORT/api/v1" "https://127.0.0.1:$PORT/api/v1" \

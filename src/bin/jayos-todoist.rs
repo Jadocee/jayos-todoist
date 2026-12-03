@@ -10,6 +10,8 @@
 //!     jayos-todoist projects            the account's projects
 //!     jayos-todoist reopen <task-id>    open a closed task again
 //!     jayos-todoist postpone <task-id> <tomorrow | next week | YYYY-MM-DD>
+//!     jayos-todoist due-soon [minutes]  timed tasks due in the next minutes,
+//!                                       each named once, for reminders
 //!     jayos-todoist add --project=<id> <text...>   into a project, where the
 //!                                       text names none
 //!
@@ -775,8 +777,8 @@ fn due_sort_key(task: &Task) -> String {
 /// What TopBar.qml and TodoistPopup.qml parse. Field order as the Python
 /// printed it.
 ///
-/// `upcoming` and `project` print the same object, so that the popup reads
-/// each of its views one way.
+/// `upcoming`, `project` and `due-soon` print the same object, so that the
+/// popup reads each of its views one way, and the reminders theirs.
 ///
 /// The two keys after `error` were added since, and say whether the tasks
 /// are the last good answer rather than this one. A stale answer keeps
@@ -1084,7 +1086,6 @@ fn private_dir(make: bool) -> Option<PathBuf> {
 /// served from here is that one, counts and all, as it was read, and its
 /// marker is what says how old it is.
 fn keep(name: &str, answer: &impl Serialize, read_at: OffsetDateTime) {
-    use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = private_dir(true) else {
         return;
     };
@@ -1095,19 +1096,30 @@ fn keep(name: &str, answer: &impl Serialize, read_at: OffsetDateTime) {
         object.insert("cached_at".to_string(), Value::String(rfc3339(read_at)));
     }
     let path = dir.join(name);
-    let beside = dir.join(format!(".{name}.{}", std::process::id()));
+    if let Err(e) = write_private(&path, &value.to_string()) {
+        eprintln!("jayos-todoist: could not keep the answer in {}: {e}", path.display());
+    }
+}
+
+/// Write `text` to `path`, in the cache directory, 0600: beside it first and
+/// renamed over it, so that a reader finds the old file or the new one and
+/// never half of one.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let beside = path.with_file_name(format!(".{name}.{}", std::process::id()));
     let written = (|| -> io::Result<()> {
         // A file left at this name by an earlier run of the same pid is ours.
         let _ = fs::remove_file(&beside);
         let mut file =
             fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside)?;
-        file.write_all(value.to_string().as_bytes())?;
-        fs::rename(&beside, &path)
+        file.write_all(text.as_bytes())?;
+        fs::rename(&beside, path)
     })();
-    if let Err(e) = written {
+    if written.is_err() {
         let _ = fs::remove_file(&beside);
-        eprintln!("jayos-todoist: could not keep the answer in {}: {e}", path.display());
     }
+    written
 }
 
 /// The last good answer under `name`, where `error` lets it stand and there
@@ -1152,6 +1164,132 @@ fn rfc3339(at: OffsetDateTime) -> String {
         hours.unsigned_abs(),
         minutes.unsigned_abs()
     )
+}
+
+// ── due soon ─────────────────────────────────────────────────────────────────
+
+/// The longest lead `due-soon` takes, a day: what it asks Todoist for is
+/// today and tomorrow, and no further.
+const MAX_LEAD: i64 = 24 * 60;
+
+/// The record of what `due-soon` has named, in the cache directory.
+const REMINDED: &str = "reminded.json";
+
+/// A task `due-soon` has named, and the time it named it for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Reminded {
+    id: String,
+    due: String,
+    /// The moment it is due, in seconds since 1970, by which the record is
+    /// dropped a day after.
+    at: i64,
+}
+
+/// The tasks due at a time in the next `minutes`, each named once.
+///
+/// For the shell's reminders, which run this once a minute while they are
+/// on and raise a notification for each task it names. A task is named once
+/// for each time it is due: `reminded.json` records its id and `due`, so the
+/// next minute's run leaves it out, and a task moved to another time is
+/// named again, for that one. A task due on a day and not at a time is never
+/// named, having no moment to be ahead of.
+///
+/// Nothing kept is served, unlike the views: a reminder from an old answer
+/// could be of a task already done, so a failure names nothing, and says
+/// why in `error`. Where the record cannot be kept, nothing is named and
+/// `error` is `"no record"`, since naming the tasks without it would name
+/// them again every minute until they were due.
+fn cmd_due_soon(minutes: i64, clock: Clock) -> ExitCode {
+    let minutes = minutes.clamp(1, MAX_LEAD);
+    let Some(tok) = token() else {
+        return emit::json(&Status::default());
+    };
+    let api = Api::new();
+    let failed = |error: String| Status { configured: true, error, ..Status::default() };
+    match fetch_due_with(clock.offset, |path, params| api.get(path, &tok, params)) {
+        Err(error) => emit::json(&failed(status_error(&error))),
+        Ok(tasks) => match remind_once(due_within(tasks, clock, minutes), clock.now) {
+            Some(named) => emit::json(&Status {
+                configured: true,
+                count: named.len(),
+                tasks: named,
+                ..Status::default()
+            }),
+            None => emit::json(&failed("no record".to_string())),
+        },
+    }
+}
+
+/// The one request `due-soon` makes, through `get`, so that a test can read
+/// it: today's and tomorrow's tasks, which hold every moment a day's lead
+/// can reach.
+fn fetch_due_with(
+    offset: UtcOffset,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let data =
+        get("/tasks/filter", &[("query", "today | tomorrow"), ("lang", "en"), ("limit", PAGE)])?;
+    Ok(normalise(task_array(&data, &["results", "items"]), offset))
+}
+
+/// The moment a task is due, from the day and time it falls on by this
+/// machine's clock: `None` for one due on a day, or with no date.
+fn moment(task: &Task, offset: UtcOffset) -> Option<OffsetDateTime> {
+    let day = parse_due_date(&task.day)?;
+    let (hours, minutes) = task.time.split_once(':')?;
+    let time = Time::from_hms(hours.parse().ok()?, minutes.parse().ok()?, 0).ok()?;
+    Some(PrimitiveDateTime::new(day, time).assume_offset(offset))
+}
+
+/// The tasks due from now to `minutes` from now, both ends kept, the
+/// earliest first and the most urgent first of those due together.
+fn due_within(tasks: Vec<Task>, clock: Clock, minutes: i64) -> Vec<(i64, Task)> {
+    let end = clock.now + time::Duration::minutes(minutes);
+    let mut soon: Vec<(i64, Task)> = tasks
+        .into_iter()
+        .filter_map(|task| {
+            let at = moment(&task, clock.offset)?;
+            (at >= clock.now && at <= end).then(|| (at.unix_timestamp(), task))
+        })
+        .collect();
+    soon.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.priority.cmp(&a.1.priority)));
+    soon
+}
+
+/// Of `soon`, the tasks not yet named for their time, now recorded as
+/// named. A record more than a day past its moment is dropped, which keeps
+/// the file to the tasks still near. `None` where the record cannot be read
+/// or kept; one that does not parse is begun again, at the cost of naming a
+/// task twice.
+fn remind_once(soon: Vec<(i64, Task)>, now: OffsetDateTime) -> Option<Vec<Task>> {
+    let path = private_dir(true)?.join(REMINDED);
+    let mut record: Vec<Reminded> = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            eprintln!("jayos-todoist: could not read {}: {e}", path.display());
+            return None;
+        }
+    };
+    let held = record.len();
+    let horizon = now.unix_timestamp() - 24 * 60 * 60;
+    record.retain(|r| r.at >= horizon);
+    let mut named = Vec::new();
+    for (at, task) in soon {
+        if record.iter().any(|r| r.id == task.id && r.due == task.due) {
+            continue;
+        }
+        record.push(Reminded { id: task.id.clone(), due: task.due.clone(), at });
+        named.push(task);
+    }
+    if record.len() != held || !named.is_empty() {
+        let text = serde_json::to_string(&record).ok()?;
+        if let Err(e) = write_private(&path, &text) {
+            eprintln!("jayos-todoist: could not keep {}: {e}", path.display());
+            return None;
+        }
+    }
+    Some(named)
 }
 
 // ── search ───────────────────────────────────────────────────────────────────
@@ -1579,12 +1717,13 @@ fn main() -> ExitCode {
         "postpone" => {
             cmd_postpone(args.positional(0), &args.rest().get(1..).unwrap_or(&[]).join(" "), clock)
         }
+        "due-soon" => cmd_due_soon(args.positional_number(0, 10), clock),
         other => emit::unknown_command(
             &args.program,
             other,
             &[
                 "status", "complete", "check", "add", "search", "upcoming", "project", "projects",
-                "reopen", "postpone",
+                "reopen", "postpone", "due-soon",
             ],
         ),
     }
@@ -2224,6 +2363,61 @@ mod tests {
             serde_json::to_string(&Projects::default()).expect("a plain struct"),
             r#"{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}"#
         );
+    }
+
+    // ── due soon ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn due_soon_asks_for_today_and_tomorrow_a_page_of_200() {
+        let mut asked = Vec::new();
+        let _ = fetch_due_with(UtcOffset::UTC, |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(serde_json::json!({ "results": [] }))
+        });
+        assert_eq!(
+            asked,
+            [r#"/tasks/filter [("query", "today | tomorrow"), ("lang", "en"), ("limit", "200")]"#]
+        );
+    }
+
+    #[test]
+    fn only_a_task_with_a_time_has_a_moment() {
+        assert_eq!(moment(&task("2026-12-03", 1, "a day"), UtcOffset::UTC), None);
+        assert_eq!(moment(&task("", 1, "no date"), UtcOffset::UTC), None);
+        let at = moment(&task("2026-12-03T09:30:00", 1, "a time"), offset(10)).expect("a moment");
+        assert_eq!(rfc3339(at), "2026-12-03T09:30:00+10:00");
+    }
+
+    #[test]
+    fn due_soon_keeps_its_window_both_ends_earliest_first() {
+        let today = date(2026, 12, 3);
+        let now = today.with_hms(9, 0, 0).expect("a real time").assume_utc();
+        let clock = Clock { offset: UtcOffset::UTC, today, now };
+        let tasks = vec![
+            task("2026-12-03T09:10:00", 1, "the end of the lead"),
+            task("2026-12-03T09:11:00", 4, "a minute past it"),
+            task("2026-12-03T09:00:00", 1, "now"),
+            task("2026-12-03T08:59:00", 4, "a minute gone"),
+            task("2026-12-03", 4, "all day"),
+            task("2026-12-03T09:05:00", 1, "later, less urgent"),
+            task("2026-12-03T09:05:00", 4, "later, urgent"),
+        ];
+        let soon: Vec<String> =
+            due_within(tasks, clock, 10).into_iter().map(|(_, t)| t.content).collect();
+        assert_eq!(soon, ["now", "later, urgent", "later, less urgent", "the end of the lead"]);
+    }
+
+    #[test]
+    fn a_fixed_time_is_due_at_its_instant_wherever_the_clock_is() {
+        let today = date(2026, 12, 3);
+        // 09:00 in UTC is 19:00 at +10, the clock here.
+        let now = today.with_hms(19, 0, 0).expect("a real time").assume_offset(offset(10));
+        let clock = Clock { offset: offset(10), today, now };
+        let mut fixed = Task::default();
+        let (day, time) = day_and_time("2026-12-03T09:05:00Z", offset(10));
+        fixed.day = day;
+        fixed.time = time;
+        assert_eq!(due_within(vec![fixed], clock, 10).len(), 1);
     }
 
     // ── the last good answer ─────────────────────────────────────────────────

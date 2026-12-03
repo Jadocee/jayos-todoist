@@ -15,7 +15,7 @@ the same one (`docs/RELEASES.md`).
 |---|---|---|
 | `VERSION` | The schema of the files below: 1. A reader refuses a newer one. | hand |
 | `verbs.txt` | The verbs of `jayos-todoist`, in its dispatch's order. JayOS may run these and no others. | generated |
-| `status-keys.txt` | The keys of the object `status`, `upcoming` and `project` print. JayOS may read these and no others. | generated |
+| `status-keys.txt` | The keys of the object `status`, `upcoming`, `project` and `due-soon` print. JayOS may read these and no others. | generated |
 | `task-keys.txt` | The keys of each task, in that object's `tasks` and in every list of tasks a verb prints. JayOS may read these and no others. | generated |
 | `projects-keys.txt` | The keys of the object `projects` prints. JayOS may read these and no others. | generated |
 | `project-keys.txt` | The keys of each project in its `projects`. JayOS may read these and no others. | generated |

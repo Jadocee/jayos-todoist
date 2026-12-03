@@ -13,8 +13,8 @@
 # written by hand beside the code would be a second description of it, and
 # the two would drift. verbs.txt from the dispatch in main(); status-keys.txt
 # and task-keys.txt from the fields of the two structs `status` prints, which
-# `upcoming` and `project` print too, and whose task every verb that lists
-# tasks prints; projects-keys.txt and project-keys.txt from the two structs
+# `upcoming`, `project` and `due-soon` print too, and whose task every verb
+# that lists tasks prints; projects-keys.txt and project-keys.txt from the two structs
 # `projects` prints; reply-keys.txt from the envelope src/support/emit.rs
 # prints for the verbs that change something; runtime.txt from what the
 # program reads and writes -- the environment's overrides, the token file
@@ -124,7 +124,7 @@ generate() { # generate <dir>
     { header "The verbs of jayos-todoist, in /usr/bin, in its dispatch's order; with none it runs status." \
           "the dispatch in src/bin/jayos-todoist.rs's main()"
       printf '%s\n' "$verbs"; } > "$dir/verbs.txt"
-    { header "The keys of the object \`jayos-todoist status\`, \`upcoming\` and \`project\` print, in the order they print them." \
+    { header "The keys of the object \`jayos-todoist status\`, \`upcoming\`, \`project\` and \`due-soon\` print, in the order they print them." \
           "the fields of Status in src/bin/jayos-todoist.rs"
       printf '%s\n' "$status"; } > "$dir/status-keys.txt"
     { header "The keys of each task every verb that lists tasks prints, in the order it prints them." \
@@ -146,7 +146,8 @@ generate() { # generate <dir>
       printf '%s\n' "# and QS_SETTINGS stand in for the two paths. JAYOS_TODOIST_API points every request at a"
       printf '%s\n' "# stand-in Todoist on this machine, for the package's own tests; JayOS never sets it."
       printf '%s\n' "# \$CACHE is \$XDG_CACHE_HOME where it is absolute, or ~/.cache; the directory is 0700 and"
-      printf '%s\n' "# holds the last good answer of each view, 0600, and nothing of the token."
+      printf '%s\n' "# holds the last good answer of each view and due-soon's record of what it named, each"
+      printf '%s\n' "# 0600, and nothing of the token."
       printf '%s\n' "$reads"; } > "$dir/runtime.txt"
     { header "The verbs of packaging/steps.sh, which JayOS's recipe calls, with their arguments." \
           "packaging/steps.sh's dispatch"
