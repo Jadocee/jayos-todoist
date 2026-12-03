@@ -111,7 +111,8 @@ generate() { # generate <dir>
           "src/bin/jayos-todoist.rs"
       printf '%s\n' "# \$CONFIG is \$XDG_CONFIG_HOME, or ~/.config; \$SETTINGS is the shell's settings.json, where JayOS's"
       printf '%s\n' "# paths.sh and Paths.qml put it. The token file wins over the key, and QS_TODOIST_TOKEN_FILE"
-      printf '%s\n' "# and QS_SETTINGS stand in for the two paths."
+      printf '%s\n' "# and QS_SETTINGS stand in for the two paths. JAYOS_TODOIST_API points every request at a"
+      printf '%s\n' "# stand-in Todoist on this machine, for the package's own tests; JayOS never sets it."
       printf '%s\n' "$reads"; } > "$dir/runtime.txt"
     { header "The verbs of packaging/steps.sh, which JayOS's recipe calls, with their arguments." \
           "packaging/steps.sh's dispatch"

@@ -133,9 +133,10 @@ step_check() {
     # And the release binary itself, run the way JayOS runs it: over a token
     # file and a settings file of its own, never the machine's. A 2 is a
     # failure here -- a suite saying it examined nothing, over a binary that
-    # was just built -- since jq, which the suites read JSON with, is in this
-    # recipe's checkdepends.
-    for suite in test-cli.sh; do
+    # was just built -- since jq, which the suites read JSON with, and
+    # python, which runs test-api.sh's stand-in Todoist, are in this recipe's
+    # checkdepends.
+    for suite in test-cli.sh test-api.sh; do
         [[ -f "$ROOT/tests/shell/$suite" ]] || die "no tests/shell/$suite to run the build against"
         JAYOS_TODOIST_BIN_DIR="$ROOT/target/release" bash "$ROOT/tests/shell/$suite"
         status=$?

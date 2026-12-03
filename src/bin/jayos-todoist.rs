@@ -9,6 +9,10 @@
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
 //!
+//! `JAYOS_TODOIST_API` points every request at a stand-in Todoist on this
+//! machine instead, for tests/shell/test-api.sh; `loopback_base` says what it
+//! takes and why nothing else.
+//!
 //! The token is a bearer credential with full read/write access to your Todoist
 //! account. Two things follow from that:
 //!
@@ -48,7 +52,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use time::{Date, Month, OffsetDateTime, UtcOffset};
 
 /// The unified API, and the only one.
@@ -211,24 +216,185 @@ impl ReqError {
     }
 }
 
-/// A client with a deadline over the whole request.
-fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).build().new_agent()
+/// A stand-in Todoist's address, from `JAYOS_TODOIST_API`, where it is one
+/// this program will send the token to.
+///
+/// The token travels with every request, so the override is held to this
+/// machine: plain HTTP to 127.0.0.1, [::1] or localhost, with a port, and a
+/// path of plain characters after it. That is what tests/shell/test-api.sh
+/// needs to run every verb through real HTTP against a stand-in, and nothing
+/// more: a value that named any other host -- a typo, or a variable set by
+/// something that wanted the credential -- would send a full-access token
+/// wherever it pointed. `None` refuses the value, and `Api` then sends
+/// nothing at all.
+fn loopback_base(value: &str) -> Option<String> {
+    let rest = ["http://127.0.0.1:", "http://[::1]:", "http://localhost:"]
+        .iter()
+        .find_map(|prefix| value.strip_prefix(prefix))?;
+    let port_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (port, path) = rest.split_at(port_len);
+    // A port, then nothing or a path: an `@` straight after the port would
+    // make everything before it a user name and the host whatever follows.
+    if port.is_empty() || port.len() > 5 || !(path.is_empty() || path.starts_with('/')) {
+        return None;
+    }
+    if !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)) {
+        return None;
+    }
+    Some(value.trim_end_matches('/').to_string())
+}
+
+/// Where requests go, and the client that sends them.
+///
+/// Every request this program makes goes through here, so the deadline, the
+/// statuses and the one retry a 429 earns are the same for every verb.
+struct Api {
+    /// `None` when `JAYOS_TODOIST_API` was set to something `loopback_base`
+    /// refused: every request then fails as unreachable, unsent.
+    base: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl Api {
+    fn new() -> Api {
+        let (base, loopback) = match env::var_os("JAYOS_TODOIST_API") {
+            None => (Some(BASE_V1.to_string()), false),
+            Some(value) => match loopback_base(&value.to_string_lossy()) {
+                Some(base) => (Some(base), true),
+                None => {
+                    eprintln!(
+                        "jayos-todoist: JAYOS_TODOIST_API is not http:// to 127.0.0.1, [::1] or \
+                         localhost with a port, so nothing is sent"
+                    );
+                    (None, false)
+                }
+            },
+        };
+        // Statuses as answers rather than errors, so that a 429's
+        // Retry-After can be read before the response is let go.
+        let mut config =
+            ureq::Agent::config_builder().timeout_global(Some(TIMEOUT)).http_status_as_error(false);
+        if loopback {
+            // A stand-in on this machine is reached directly. HTTP_PROXY
+            // names a proxy for the network, and sending the token through
+            // one to reach 127.0.0.1 would show it to the proxy.
+            config = config.proxy(None);
+        }
+        Api { base, agent: config.build().new_agent() }
+    }
+
+    fn url(&self, path: &str) -> Result<String, ReqError> {
+        match &self.base {
+            Some(base) => Ok(format!("{base}{path}")),
+            None => Err(ReqError::Unreachable("URLError")),
+        }
+    }
+
+    /// GET a path with query parameters, and parse what comes back.
+    fn get(&self, path: &str, tok: &Token, params: &[(&str, &str)]) -> Result<Value, ReqError> {
+        let url = self.url(path)?;
+        let mut response = with_retry(|remaining| {
+            let mut request = self
+                .agent
+                .get(&url)
+                .header("Authorization", tok.header())
+                .header("User-Agent", USER_AGENT);
+            for (key, value) in params {
+                request = request.query(*key, *value);
+            }
+            request.config().timeout_global(Some(remaining)).build().call()
+        })?;
+        read_json(&mut response)
+    }
+
+    /// POST a path, with a JSON body or none, and hand back the response
+    /// unread: whether its body matters is the caller's to say.
+    fn post(
+        &self,
+        path: &str,
+        tok: &Token,
+        body: Option<&Value>,
+    ) -> Result<ureq::http::Response<ureq::Body>, ReqError> {
+        let url = self.url(path)?;
+        with_retry(|remaining| {
+            let request = self
+                .agent
+                .post(&url)
+                .header("Authorization", tok.header())
+                .header("User-Agent", USER_AGENT)
+                .config()
+                .timeout_global(Some(remaining))
+                .build();
+            match body {
+                Some(body) => request.send_json(body),
+                None => request.send_empty(),
+            }
+        })
+    }
+}
+
+/// Send a request, and once more after a 429 where the wait fits.
+///
+/// Todoist answers 429 when an account has made too many requests, with
+/// Retry-After saying how long to wait. One retry, and only where the wait and
+/// a second attempt fit inside TIMEOUT from the first request's start: the
+/// bar's poll and the popup wait on this, and TIMEOUT is what they were
+/// promised. A second 429, or a wait that does not fit, is the 429 returned.
+/// A 429 is a request refused before it ran, so a write sent again is not a
+/// write made twice.
+fn with_retry(
+    mut attempt: impl FnMut(Duration) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<ureq::http::Response<ureq::Body>, ReqError> {
+    let started = Instant::now();
+    let first = attempt(TIMEOUT).map_err(classify)?;
+    if first.status().as_u16() != 429 {
+        return answered(first);
+    }
+    let wait = retry_after(first.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+    let Some(remaining) = retry_budget(wait, started.elapsed()) else {
+        eprintln!(
+            "jayos-todoist: Todoist asked for a wait of {}s, past the request's deadline",
+            wait.as_secs()
+        );
+        return answered(first);
+    };
+    drop(first);
+    thread::sleep(wait);
+    answered(attempt(remaining).map_err(classify)?)
+}
+
+/// A status of 400 or more is the request refused, with that status.
+fn answered(
+    response: ureq::http::Response<ureq::Body>,
+) -> Result<ureq::http::Response<ureq::Body>, ReqError> {
+    match response.status().as_u16() {
+        code if code >= 400 => Err(ReqError::Http(code)),
+        _ => Ok(response),
+    }
+}
+
+/// How long a 429's Retry-After asks for: whole seconds, the form Todoist
+/// sends, and one second where it is missing or in another form.
+fn retry_after(header: Option<&str>) -> Duration {
+    Duration::from_secs(header.and_then(|v| v.trim().parse().ok()).unwrap_or(1))
+}
+
+/// The deadline left for a retry after `wait`, where a second attempt still
+/// has a second of it, from a first request that took `elapsed`.
+fn retry_budget(wait: Duration, elapsed: Duration) -> Option<Duration> {
+    TIMEOUT.checked_sub(elapsed + wait).filter(|left| *left >= Duration::from_secs(1))
 }
 
 /// Split the failures `call()` reports into the two the Python told apart.
+///
+/// A status is not among them: the agent hands statuses back as responses,
+/// and `answered` reads them.
 fn classify(error: ureq::Error) -> ReqError {
-    match error {
-        ureq::Error::StatusCode(code) => ReqError::Http(code),
-        other => {
-            let kind =
-                if matches!(other, ureq::Error::Timeout(_)) { "TimeoutError" } else { "URLError" };
-            // Stderr, never stdout: the caller is parsing stdout as JSON, and
-            // this line is for the person running the helper in a terminal.
-            eprintln!("jayos-todoist: request failed: {other}");
-            ReqError::Unreachable(kind)
-        }
-    }
+    let kind = if matches!(error, ureq::Error::Timeout(_)) { "TimeoutError" } else { "URLError" };
+    // Stderr, never stdout: the caller is parsing stdout as JSON, and this
+    // line is for the person running the helper in a terminal.
+    eprintln!("jayos-todoist: request failed: {error}");
+    ReqError::Unreachable(kind)
 }
 
 /// Read a response body and parse it as JSON.
@@ -262,38 +428,13 @@ fn read_json(response: &mut ureq::http::Response<ureq::Body>) -> Result<Value, R
     })
 }
 
-/// GET a path, with query parameters.
-fn get_json(
-    base: &str,
-    path: &str,
-    tok: &Token,
-    params: &[(&str, &str)],
-) -> Result<Value, ReqError> {
-    let mut request = agent()
-        .get(format!("{base}{path}"))
-        .header("Authorization", tok.header())
-        .header("User-Agent", USER_AGENT);
-    for (key, value) in params {
-        request = request.query(*key, *value);
-    }
-
-    let mut response = request.call().map_err(classify)?;
-    read_json(&mut response)
-}
-
 /// POST a path with no body, discarding whatever comes back.
 ///
 /// The body is still read and parsed, because the Python's shared `request()`
 /// did: a close that answered with something unparseable failed there, and
 /// fails here.
-fn post_empty(base: &str, path: &str, tok: &Token) -> Result<(), ReqError> {
-    let mut response = agent()
-        .post(format!("{base}{path}"))
-        .header("Authorization", tok.header())
-        .header("User-Agent", USER_AGENT)
-        .send_empty()
-        .map_err(classify)?;
-    read_json(&mut response).map(|_| ())
+fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
+    read_json(&mut api.post(path, tok, None)?).map(|_| ())
 }
 
 // ── tasks ────────────────────────────────────────────────────────────────────
@@ -317,8 +458,8 @@ struct Task {
 /// The filter is evaluated by Todoist, not here: it understands the account's
 /// timezone and recurrence rules, which reimplementing would get subtly wrong
 /// for anyone not in UTC.
-fn fetch_tasks(tok: &Token) -> Result<Vec<Task>, ReqError> {
-    fetch_tasks_with(|path, params| get_json(BASE_V1, path, tok, params))
+fn fetch_tasks(api: &Api, tok: &Token) -> Result<Vec<Task>, ReqError> {
+    fetch_tasks_with(|path, params| api.get(path, tok, params))
 }
 
 /// The one request `fetch_tasks` makes, through `get`, so that a test can
@@ -532,7 +673,7 @@ fn cmd_status() -> ExitCode {
         return emit::json(&Status::default());
     };
 
-    let mut tasks = match fetch_tasks(&tok) {
+    let mut tasks = match fetch_tasks(&Api::new(), &tok) {
         Ok(tasks) => tasks,
         Err(error) => {
             return emit::json(&Status {
@@ -581,7 +722,7 @@ fn cmd_search(term: &str) -> ExitCode {
     }
 
     let query = format!("search: {term}");
-    match get_json(BASE_V1, "/tasks/filter", &tok, &[("query", &query), ("lang", "en")]) {
+    match Api::new().get("/tasks/filter", &tok, &[("query", &query), ("lang", "en")]) {
         // "results" only, no "items": the Python's default here was a bare
         // list rather than the document, so a response in any other shape is
         // no results.
@@ -605,7 +746,8 @@ fn cmd_complete(task_id: Option<&str>) -> ExitCode {
         return emit::failure("complete needs a task id");
     }
 
-    if close_task_with(task_id, |path| post_empty(BASE_V1, path, &tok)).is_ok() {
+    let api = Api::new();
+    if close_task_with(task_id, |path| post_empty(&api, path, &tok)).is_ok() {
         return emit::success();
     }
     // The reason is on stderr already, from the request that failed. This
@@ -694,19 +836,12 @@ fn cmd_add(text: &str) -> ExitCode {
     let content = with_date_hint(text);
     // No v2 fallback and no reading of the response: the Python sent this to
     // v1 and looked only at whether the request threw.
-    let sent = agent()
-        .post(format!("{BASE_V1}/tasks/quick"))
-        .header("Authorization", tok.header())
-        .header("User-Agent", USER_AGENT)
-        .send_json(serde_json::json!({ "text": content }));
-
-    match sent {
+    let body = serde_json::json!({ "text": content });
+    match Api::new().post("/tasks/quick", &tok, Some(&body)) {
         Ok(_) => emit::success(),
         // status_error's vocabulary, which names the problem without naming
         // the credential.
-        Err(error) => {
-            emit::failure(format!("could not add the task: {}", status_error(&classify(error))))
-        }
+        Err(error) => emit::failure(format!("could not add the task: {}", status_error(&error))),
     }
 }
 
@@ -774,7 +909,7 @@ fn cmd_check() -> ExitCode {
     // Printed as it goes rather than assembled and printed at the end: this
     // request can take fifteen seconds, and the lines above are what tell the
     // person the wait is the network rather than the token.
-    match fetch_tasks(&tok) {
+    match fetch_tasks(&Api::new(), &tok) {
         Err(ReqError::Http(code)) => {
             let reason = if code == 401 || code == 403 {
                 "unauthorised".to_string()
@@ -929,6 +1064,58 @@ mod tests {
         let host = concat!("https://", "api.todoist.com");
         assert!(!code.contains(old_api), "the code names {old_api}");
         assert_eq!(code.matches(host).count(), 1, "the code names {host} more than once");
+    }
+
+    #[test]
+    fn a_stand_in_is_taken_only_on_this_machine() {
+        for (value, base) in [
+            ("http://127.0.0.1:8080/api/v1", "http://127.0.0.1:8080/api/v1"),
+            ("http://127.0.0.1:8080/api/v1/", "http://127.0.0.1:8080/api/v1"),
+            ("http://[::1]:1/api/v1", "http://[::1]:1/api/v1"),
+            ("http://localhost:65535", "http://localhost:65535"),
+        ] {
+            assert_eq!(loopback_base(value).as_deref(), Some(base), "{value}");
+        }
+        for value in [
+            "",
+            "https://api.example.com/api/v1",
+            "https://127.0.0.1:8080/api/v1",
+            "http://127.0.0.1/api/v1",
+            "http://127.0.0.1:/api/v1",
+            "http://127.0.0.1:123456/api/v1",
+            "http://127.0.0.1:8080@example.com/api/v1",
+            "http://127.0.0.1:8080.example.com/api/v1",
+            "http://127.0.0.2:8080/api/v1",
+            "http://localhost.example.com:8080/api/v1",
+            "http://127.0.0.1:8080/api/v1?token=x",
+            "http://127.0.0.1:8080/api/v1#x",
+            " http://127.0.0.1:8080/api/v1",
+        ] {
+            assert_eq!(loopback_base(value), None, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_retry_after_is_whole_seconds_or_one() {
+        assert_eq!(retry_after(Some("3")), Duration::from_secs(3));
+        assert_eq!(retry_after(Some(" 0 ")), Duration::from_secs(0));
+        assert_eq!(retry_after(None), Duration::from_secs(1));
+        assert_eq!(retry_after(Some("Wed, 21 Oct 2026 07:28:00 GMT")), Duration::from_secs(1));
+        assert_eq!(retry_after(Some("-2")), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_retry_waits_only_inside_the_deadline() {
+        let s = Duration::from_secs;
+        assert_eq!(
+            retry_budget(s(1), Duration::from_millis(200)),
+            Some(TIMEOUT - s(1) - Duration::from_millis(200))
+        );
+        assert_eq!(retry_budget(s(13), s(1)), Some(s(1)));
+        // Less than a second left for the second attempt is no retry.
+        assert_eq!(retry_budget(s(13), Duration::from_millis(1500)), None);
+        assert_eq!(retry_budget(s(30), s(0)), None);
+        assert_eq!(retry_budget(s(15), s(0)), None);
     }
 
     fn date(year: i32, month: u8, day: u8) -> Date {

@@ -138,7 +138,8 @@ else
     check "and every suite tests/shell holds that runs the program was handed the build just made" \
         "$(for s in $SUITES; do printf '%s %s|' "$s" "$TREE/target/release"; done | sed 's/|$//')" \
         "$(paste -sd'|' "$WORK/suite.bin")"
-    check "which is test-cli.sh at least" "1" "$(grep -cx 'test-cli.sh' <<<"$(tr ' ' '\n' <<<"$SUITES")")"
+    check "which is test-cli.sh and test-api.sh at least" "2" \
+        "$(grep -cxE 'test-(cli|api)\.sh' <<<"$(tr ' ' '\n' <<<"$SUITES")")"
 
     # The first program here that links something outside glibc and
     # gcc-libs, read with the same readelf the gate uses.
@@ -228,7 +229,8 @@ check "every verb it calls is one contract/steps.txt lists" "" \
 check "depends: the binary's libraries, and nothing else" "glibc gcc-libs" "$(recipe_array depends | paste -sd' ' -)"
 check "makedepends: cargo, git and mold, which steps.sh links with" "cargo git mold" \
     "$(recipe_array makedepends | paste -sd' ' -)"
-check "checkdepends: jq, which the suites read JSON with" "jq" "$(recipe_array checkdepends | paste -sd' ' -)"
+check "checkdepends: jq, which the suites read JSON with, and python, which runs the stand-in" "jq python" \
+    "$(recipe_array checkdepends | paste -sd' ' -)"
 check "licence: MIT" "MIT" "$(recipe_array license | paste -sd' ' -)"
 check "and no install file: nothing runs when it lands" "" "$(sed -n 's/^install=//p' "$RECIPE")"
 

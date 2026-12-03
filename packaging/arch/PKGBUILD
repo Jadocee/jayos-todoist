@@ -40,9 +40,10 @@ depends=('glibc' 'gcc-libs')
 # here so that both recipes ask for the same makedepends; and mold, which
 # packaging/steps.sh links with and refuses to build without.
 makedepends=('cargo' 'git' 'mold')
-# jq, which tests/shell's suites read the command's JSON with; binutils'
-# readelf comes with base-devel.
-checkdepends=('jq')
+# jq, which tests/shell's suites read the command's JSON with; python, which
+# runs test-api.sh's stand-in Todoist on this machine, from its standard
+# library alone; binutils' readelf comes with base-devel.
+checkdepends=('jq' 'python')
 # !lto: makepkg's lto option adds -flto=auto to C flags that reach only
 # ring's C, which the release profile's own LTO does not cover anyway.
 # !debug: the profile strips, so a -debug split package would be empty.

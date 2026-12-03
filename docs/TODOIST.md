@@ -29,7 +29,9 @@ a task with none.
 <code>"` for another status, and `"unreachable"` for a network that did not
 answer or a body that would not parse. A non-zero exit would tell a poller
 nothing it does not already have. **Run**: `tests/shell/test-cli.sh` with no
-token, and the unit tests of the error's words.
+token, `tests/shell/test-api.sh` over a 401, a 403, a 404, a 500, a body
+that is not JSON, one cut short and a connection closed unanswered, and the
+unit tests of the error's words.
 
 **The count is everything due, and the list is twenty.** `count` and
 `overdue` count every task the filter matched; `tasks` holds the first twenty
@@ -59,20 +61,50 @@ characters it has, not what it is, and no error path carries it. It travels
 in the `Authorization` header and never in a URL, so nothing that formats a
 request or an error can carry it out of the process. A `{:?}` of it prints
 `Token(<redacted>)`. **Run**: the unit tests of the report and the
-redaction, and `tests/shell/test-cli.sh`'s run of every verb with no token.
+redaction, `tests/shell/test-cli.sh`'s run of every verb with no token, and
+`tests/shell/test-api.sh`, which reads the header each request carried, and
+looks for the token in every request's path and query and in everything the
+program printed, after an answer and after each kind of failure.
 
 ## Requests
 
 One host, `https://api.todoist.com/api/v1`, and a deadline of fifteen seconds
 over the whole request, not each read, so a server that dribbles a byte a
-second cannot hold the popup open. A body is read up to 8 MiB. TLS is
-rustls, with the certificate roots compiled in. **Run**: the unit test that
-the code names one Todoist host. **Read**: the rest, from ureq's
-documentation.
+second cannot hold the popup open. Todoist's reference gives fifteen seconds
+as its own processing timeout for a standard request. A body is read up to
+8 MiB. TLS is rustls, with the certificate roots compiled in. **Run**: the
+unit test that the code names one Todoist host. **Read**: the deadline and
+the TLS, from ureq's documentation.
+
+**A 429 is waited on once.** Todoist answers 429 when an account has made
+too many requests, with `Retry-After` in seconds. The request is sent once
+more after that wait, and only where the wait and a second attempt fit inside
+the fifteen seconds from the first request's start; a second 429, or a wait
+that does not fit, is the 429 returned, which `status` reports as `http 429`.
+A 429 is a request refused before it ran, so a close or an add sent again is
+not one made twice. `Retry-After` in another form than whole seconds, or
+missing, is read as one second. **Run**: `tests/shell/test-api.sh`, over a
+wait of one second, a second 429, a wait of thirty, and a close; and the unit
+tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
+from its reference's errors section.
+
+**A stand-in, and nowhere else.** `JAYOS_TODOIST_API` points every request at
+a stand-in Todoist, which is how `tests/shell/test-api.sh` runs each verb
+through real HTTP. It is taken only as plain HTTP to `127.0.0.1`, `[::1]` or
+`localhost`, with a port and a plain path: the token travels with every
+request, and a value naming any other host would send it there. Anything else
+is refused, said on stderr, and every request then fails as unreachable with
+nothing sent; a proxy the environment names is not used for the stand-in,
+since it would see the token. JayOS never sets it. **Run**:
+`tests/shell/test-api.sh`, over a user name before the host, HTTPS, another
+host and no port, each sending nothing; and the unit tests of what is taken.
 
 ## What has run, and what has only been read
 
 Run here: `cargo test` (the program's unit tests and the copied `support`
-modules'), `tests/shell/test-cli.sh` over the debug build, and
-`tests/shell/test-packaging.sh`. Read and not run: every request against
-Todoist itself, which no test here makes, and makepkg over either recipe.
+modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
+debug build, and `tests/shell/test-packaging.sh`. The stand-in,
+`tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
+says Todoist answers, so a case passing there says the program does what the
+reference describes. Read and not run: every request against Todoist itself,
+which no test here makes, and makepkg over either recipe.
