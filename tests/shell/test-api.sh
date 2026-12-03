@@ -153,14 +153,38 @@ ST=$(run status)
 check "status succeeds over three tasks" "0|true|3|1|" \
     "$ST|$(out .configured)|$(out .count)|$(out .overdue)|$(out .error)"
 check "overdue first, then today's by priority, highest first" "t3 t2 t1" "$(out '[.tasks[].id] | join(" ")')"
-check "a task is the five keys, due its date" \
-    "id,content,priority,due,url|$YESTERDAY|https://app.todoist.com/app/task/t3" \
+check "a task is the Python's five keys, then the day, the time, whether it repeats and its project" \
+    "id,content,priority,due,url,day,time,recurring,project_id|$YESTERDAY|https://app.todoist.com/app/task/t3" \
     "$(out '.tasks[0] | keys_unsorted | join(",")')|$(out '.tasks[0].due')|$(out '.tasks[0].url')"
 check "one request, to the filter" "1|GET|/api/v1/tasks/filter" "$(asked)|$(first .method)|$(first .path)"
-check "asking today | overdue, in English" "today | overdue|en" "$(first '.query.query[0]')|$(first '.query.lang[0]')"
+check "asking today | overdue, in English, a page of 200" "today | overdue|en|200" \
+    "$(first '.query.query[0]')|$(first '.query.lang[0]')|$(first '.query.limit[0]')"
 check "the token in the Authorization header as a bearer" "Bearer $TOKEN" "$(first '.headers.authorization')"
 check "under the name Todoist has always seen" "quickshell-todoist/1.0" "$(first '.headers["user-agent"]')"
 check "and the token nowhere else" " nowhere" "$(leaked)"
+
+# A day, a floating time and a fixed one, and one that repeats, read on a
+# clock ten hours ahead of UTC, where "today" is that clock's date.
+AHEAD_TODAY=$(TZ=XXX-10 date +%F)
+AHEAD_TOMORROW=$(TZ=XXX-10 date -d tomorrow +%F)
+AHEAD_YESTERDAY=$(TZ=XXX-10 date -d yesterday +%F)
+TIMED=$(jq -nc --arg t "$AHEAD_TODAY" --arg y "$AHEAD_YESTERDAY" '[
+    {id: "a", content: "floating", priority: 1, project_id: "p1",
+     due: {date: ($t + "T09:30:00"), is_recurring: false, timezone: null}},
+    {id: "b", content: "fixed", priority: 1,
+     due: {date: ($y + "T22:30:00Z"), is_recurring: false, timezone: "Australia/Sydney"}},
+    {id: "c", content: "every day", priority: 1,
+     due: {date: $t, string: "every day", is_recurring: true}}]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $TIMED}")"
+EXTRA=(TZ=XXX-10)
+ST=$(run status)
+EXTRA=()
+check "a floating time keeps its day and its time" "$AHEAD_TODAY|09:30|p1" \
+    "$(out '.tasks[] | select(.id == "a") | .day')|$(out '.tasks[] | select(.id == "a") | .time')|$(out '.tasks[] | select(.id == "a") | .project_id')"
+check "a fixed one falls on the day ten hours ahead of UTC says, not overdue" "$AHEAD_TODAY|08:30|0" \
+    "$(out '.tasks[] | select(.id == "b") | .day')|$(out '.tasks[] | select(.id == "b") | .time')|$(out .overdue)"
+check "and one that repeats says so, with no time" "true||false" \
+    "$(out '.tasks[] | select(.id == "c") | .recurring')|$(out '.tasks[] | select(.id == "c") | .time')|$(out '.tasks[] | select(.id == "a") | .recurring')"
 
 echo
 echo "status: each way a request fails"
@@ -214,6 +238,67 @@ check "twenty of twenty-five" "20" "$(out length)"
 scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
 ST=$(run search milk)
 check "a failure is an empty list, and success" "0|[]" "$ST|$(cat "$WORK/out")"
+
+echo
+echo "upcoming: the next days, each task with its day"
+WEEK=$(jq -nc --argjson y "$(task u0 'last week' 4 "$YESTERDAY")" \
+    --argjson a "$(task u1 'today' 1 "$TODAY")" \
+    --argjson b "$(task u2 'in three days' 2 "$(date -u -d '+3 days' +%F)")" \
+    --argjson c "$(task u3 'in six days' 1 "$(date -u -d '+6 days' +%F)")" \
+    --argjson d "$(task u4 'in seven days' 1 "$(date -u -d '+7 days' +%F)")" \
+    --argjson e "$(task u5 'no date' 1 "")" \
+    --argjson f "$(task u6 'tomorrow, urgent' 4 "$TOMORROW")" '[$y, $a, $b, $c, $d, $e, $f]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $WEEK}")"
+ST=$(run upcoming)
+check "with no number it is seven days, today among them, a page of 200" "0|1|today | next 7 days|en|200" \
+    "$ST|$(asked)|$(first '.query.query[0]')|$(first '.query.lang[0]')|$(first '.query.limit[0]')"
+check "keeping today to the sixth day after it, by day: the overdue, the undated and the eighth day left out" \
+    "u1 u6 u2 u3|4|0" "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
+check "each with the day it falls on" "$TODAY $TOMORROW" "$(out '[.tasks[0:2][].day] | join(" ")')"
+check "in status's shape" "configured,count,overdue,tasks,error" "$(out 'keys_unsorted | join(",")')"
+run upcoming 3 >/dev/null
+check "upcoming 3 asks for three days, and keeps them" "today | next 3 days|u1 u6" \
+    "$(first '.query.query[0]')|$(out '[.tasks[].id] | join(" ")')"
+run upcoming 1 >/dev/null
+check "upcoming 1 is today" "today|u1" "$(first '.query.query[0]')|$(out '[.tasks[].id] | join(" ")')"
+run upcoming 90 >/dev/null
+check "a number past four weeks is four weeks" "today | next 28 days" "$(first '.query.query[0]')"
+run upcoming soon >/dev/null
+check "and one that is not a number is seven days" "today | next 7 days" "$(first '.query.query[0]')"
+scenario "$(answer 'GET /api/v1/tasks/filter' 401 '{}')"
+ST=$(run upcoming)
+check "a rejected token is unauthorised, as status says it" "0|true|unauthorised|0" \
+    "$ST|$(out .configured)|$(out .error)|$(out '.tasks | length')"
+
+echo
+echo "project and projects"
+PROJECTS='{"results": [
+    {"id": "p0", "name": "Inbox", "color": "charcoal", "inbox_project": true, "child_order": 0, "is_archived": false},
+    {"id": "p1", "name": "Home", "color": "berry_red", "inbox_project": false, "child_order": 1, "is_archived": false}],
+  "next_cursor": null}'
+scenario "$(answer 'GET /api/v1/projects' 200 "$PROJECTS")"
+ST=$(run projects)
+check "projects asks for the account's projects, a page of 200" "0|1|GET|/api/v1/projects|200" \
+    "$ST|$(asked)|$(first .method)|$(first .path)|$(first '.query.limit[0]')"
+check "and prints each as four keys, in Todoist's order, the Inbox marked" \
+    "true||p0,Inbox,charcoal,true|p1,Home,berry_red,false" \
+    "$(out .configured)|$(out .error)|$(out '[.projects[] | [.id, .name, .color, (.inbox | tostring)] | join(",")] | join("|")')"
+check "  four and no more" "id,name,color,inbox" "$(out '.projects[0] | keys_unsorted | join(",")')"
+scenario "$(answer 'GET /api/v1/projects' 500 '{}')"
+ST=$(run projects)
+check "a failure says why, with no projects" "0|true|http 500|0" \
+    "$ST|$(out .configured)|$(out .error)|$(out '.projects | length')"
+HOME_TASKS=$(jq -nc --argjson a "$(task h1 'fix the gate' 1 "")" \
+    --argjson b "$(task h2 'mow' 1 "$YESTERDAY")" '[$a, $b]')
+scenario "$(answer 'GET /api/v1/tasks' 200 "{\"results\": $HOME_TASKS}")"
+ST=$(run project p1)
+check "project asks for the tasks of that project, a page of 200" "0|1|/api/v1/tasks|p1|200" \
+    "$ST|$(asked)|$(first .path)|$(first '.query.project_id[0]')|$(first '.query.limit[0]')"
+check "and prints them as status does, dated first, undated too" "h2 h1|2|1" \
+    "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
+ST=$(run project)
+check "with no project it says so, and asks nothing" "0|true|no project|0" \
+    "$ST|$(out .configured)|$(out .error)|$(asked)"
 
 echo
 echo "complete"

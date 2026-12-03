@@ -5,3 +5,7 @@ content
 priority
 due
 url
+day
+time
+recurring
+project_id

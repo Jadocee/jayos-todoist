@@ -85,6 +85,15 @@ check "and no verb at all is status" \
     '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run search milk)
 check "search answers an empty list, and succeeds" "0|[]" "$ST|$(cat "$WORK/out")"
+ST=$(run upcoming)
+check "upcoming answers as status does" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run project 6Jf8VQXxpwv56VQ7)
+check "and so does project" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run projects)
+check "projects answers that nothing is configured, with no projects" \
+    '0|{"configured":false,"projects":[],"error":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run complete 6X7rM8997g3RQmvh)
 check "complete fails with the reason in the envelope" '1|false|no token configured' \
     "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
@@ -121,7 +130,8 @@ ST=$(run frobnicate)
 check "an unknown verb exits 2, the status for a command that ran nothing" 2 "$ST"
 check "with an envelope on stdout that says which" "false|unknown command: frobnicate" \
     "$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
-check "and the verbs it has on stderr" "1" "$(grep -c 'expected one of: status, complete, check, add, search' "$WORK/err")"
+check "and the verbs it has on stderr" "1" \
+    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects' "$WORK/err")"
 
 echo
 echo "stdout is only ever the answer"
@@ -129,7 +139,7 @@ echo "stdout is only ever the answer"
 # and nothing else, with no token: a diagnostic on stdout is a widget that
 # draws nothing.
 printf '{}\n' > "$SETTINGS"
-for args in "status" "search milk" "complete 1" "add milk"; do
+for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects"; do
     # shellcheck disable=SC2086
     run $args >/dev/null
     check "$args prints exactly one JSON document" "1" "$(jq -s 'length' "$WORK/out" 2>/dev/null || echo none)"

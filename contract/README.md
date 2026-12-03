@@ -15,8 +15,10 @@ the same one (`docs/RELEASES.md`).
 |---|---|---|
 | `VERSION` | The schema of the files below: 1. A reader refuses a newer one. | hand |
 | `verbs.txt` | The verbs of `jayos-todoist`, in its dispatch's order. JayOS may run these and no others. | generated |
-| `status-keys.txt` | The keys of the object `status` prints. JayOS may read these and no others. | generated |
-| `task-keys.txt` | The keys of each task, in `status`'s `tasks` and in every list of tasks a verb prints. JayOS may read these and no others. | generated |
+| `status-keys.txt` | The keys of the object `status`, `upcoming` and `project` print. JayOS may read these and no others. | generated |
+| `task-keys.txt` | The keys of each task, in that object's `tasks` and in every list of tasks a verb prints. JayOS may read these and no others. | generated |
+| `projects-keys.txt` | The keys of the object `projects` prints. JayOS may read these and no others. | generated |
+| `project-keys.txt` | The keys of each project in its `projects`. JayOS may read these and no others. | generated |
 | `runtime.txt` | What the command reads: the token file, the settings key, the overrides of both, and the stand-in Todoist's address the package's own tests set. JayOS's Todoist page and setup write the two files, and its doctor reads them. | generated |
 | `steps.txt` | The verbs of `packaging/steps.sh` and their arguments: everything JayOS's recipe calls. | generated |
 | `files.txt` | Every path the package installs, relative to `/`. JayOS reads it for where the command is; `tests/shell/test-packaging.sh` holds `steps.sh package` to it exactly, both ways. | hand |

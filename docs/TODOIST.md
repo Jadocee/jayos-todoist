@@ -12,17 +12,50 @@ program's code, read and not run.
 
 | Verb | Asks Todoist | Prints |
 |---|---|---|
-| `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en` | `{configured, count, overdue, tasks, error}` |
+| `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error}` |
 | `complete <id>` | `POST /api/v1/tasks/<id>/close` | `{"ok": true}`, or `{"ok": false, "error": ...}` and exit 1 |
 | `add <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}` | the same envelope |
 | `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
 | `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
+| `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
+| `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |
+| `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error}` |
 
 `contract/verbs.txt` lists them, made from the dispatch in `main()`, and
-`contract/status-keys.txt` and `contract/task-keys.txt` list the keys, made
-from the two structs that print them. A task is `{id, content, priority, due,
-url}`: `due` is Todoist's `due.date`, a day or a day and a time, and empty for
-a task with none.
+`contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
+`project-keys.txt` list the keys, made from the structs that print them.
+
+A task is `{id, content, priority, due, url, day, time, recurring,
+project_id}`, the first five as the shell has always read them. `due` is
+Todoist's `due.date`, a day or a day and a time, and empty for a task with
+none. `day` and `time` are when it falls on this machine's clock, `YYYY-MM-DD`
+and `HH:MM`, and `time` is empty for a task due on a day. Todoist sends a time
+two ways: floating, `2026-12-04T09:30:00`, which is that time wherever the
+person is and is read as written; and fixed, `2026-12-03T22:30:00Z`, an
+instant in UTC, which is moved to the local offset, so that a task fixed to
+another zone lands on the day the clock here says, and is overdue by that
+day rather than by the date in UTC. `recurring` is `due.is_recurring`.
+**Run**: the unit tests of each shape on clocks ten hours either side of
+UTC, and `tests/shell/test-api.sh` on a clock ten hours ahead. **Read**: the
+three shapes, from the reference's *Due dates*.
+
+**`upcoming` is today and the days after it.** `upcoming 7`, the default, is
+today and the six days after; any number from 1 to 28 is taken, a larger one
+is 28, and one that is not a number is 7. Overdue tasks are left to `status`,
+whose view lists them, and undated ones fall on no day. The filter asks
+Todoist for `today | next N days`; whether `next N days` counts today is not
+something the reference says, so today is joined to it, and the program then
+keeps exactly the window by each task's `day`, whatever the filter's edges.
+**Run**: the unit tests of the window and the stand-in's cases over a week
+with a task on each edge. **Read**: that Todoist reads `next N days`, from
+its help on filters, which the reference links to and does not reproduce.
+
+**`project` is every task still open in one project**, dated or not, sorted
+and counted as `status` is and cut to fifty. `projects` lists the account's
+projects, each `{id, name, color, inbox}`: `color` is Todoist's name for it,
+and `inbox` marks the Inbox, where Quick Add puts a task that names no
+project. **Run**: the stand-in's cases. **Read**: the fields, from the
+reference's *Projects*.
 
 **`status` exits 0 even when it failed.** The shell polls it and reads
 `error` out of the document: `"unauthorised"` for a 401 or 403, `"http
@@ -34,10 +67,13 @@ that is not JSON, one cut short and a connection closed unanswered, and the
 unit tests of the error's words.
 
 **The count is everything due, and the list is twenty.** `count` and
-`overdue` count every task the filter matched; `tasks` holds the first twenty
-by due date, then priority, then content. A task is overdue when its due date
-is before today in the local time zone, so an evening's task is not red for
-anyone west of Greenwich. **Run**: the unit tests.
+`overdue` count every task the filter matched, up to the 200 a page holds,
+where Todoist's default page of fifty would have stopped the count at fifty;
+`tasks` holds the first twenty by day, then priority, then content
+(`upcoming` and `project` hold fifty). A task is overdue when the day it falls
+on is before today in the local time zone, so an evening's task is not red
+for anyone west of Greenwich. **Run**: the unit tests, and the stand-in's
+cases of the page asked for.
 
 **`add` lands in today.** Text with no word that reads as a date --
 `today`, `tomorrow`, a weekday, a month, `next `, `in `, `at `, `am`, `pm`

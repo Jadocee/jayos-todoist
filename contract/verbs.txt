@@ -5,3 +5,6 @@ complete
 add
 search
 check
+upcoming
+project
+projects

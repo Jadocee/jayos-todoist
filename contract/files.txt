@@ -7,6 +7,8 @@ usr/bin/jayos-todoist
 usr/share/jayos-todoist/contract/README.md
 usr/share/jayos-todoist/contract/VERSION
 usr/share/jayos-todoist/contract/files.txt
+usr/share/jayos-todoist/contract/project-keys.txt
+usr/share/jayos-todoist/contract/projects-keys.txt
 usr/share/jayos-todoist/contract/runtime.txt
 usr/share/jayos-todoist/contract/status-keys.txt
 usr/share/jayos-todoist/contract/steps.txt

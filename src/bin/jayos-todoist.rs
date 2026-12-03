@@ -5,6 +5,9 @@
 //!     jayos-todoist search <term...>    matching tasks, as JSON
 //!     jayos-todoist add <text...>       create one through Quick Add
 //!     jayos-todoist check               report whether the token works
+//!     jayos-todoist upcoming [days]     the next days' tasks, as status prints
+//!     jayos-todoist project <id>        one project's tasks, as status prints
+//!     jayos-todoist projects            the account's projects
 //!
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
@@ -54,7 +57,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
-use time::{Date, Month, OffsetDateTime, UtcOffset};
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 /// The unified API, and the only one.
 ///
@@ -84,6 +87,17 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 
 /// How many tasks reach the widget. Both `status` and `search` sliced to this.
 const MAX_TASKS: usize = 20;
+
+/// How many tasks `upcoming` and `project` list. More than the bar's twenty: a
+/// week, or a project, holds more than a day does, and the popup scrolls.
+const MAX_LISTED: usize = 50;
+
+/// The page a request asks for, Todoist's largest. Its default is fifty, and
+/// a count of what is due made from a page of fifty stops at fifty.
+const PAGE: &str = "200";
+
+/// The longest window `upcoming` looks ahead, in days: four weeks.
+const MAX_DAYS: i64 = 28;
 
 // ── the token ────────────────────────────────────────────────────────────────
 
@@ -444,6 +458,10 @@ fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
 /// The field order is the order the Python's dict literal had, and it is worth
 /// keeping: nothing iterates a task object today, but a diff against the
 /// Python's output is how this port is checked.
+///
+/// The five keys the Python printed come first, as they were; the four after
+/// them were added since, and a reader that knows only the five reads the
+/// same five it always did.
 #[derive(Debug, Default, Clone, PartialEq, Serialize)]
 struct Task {
     id: String,
@@ -451,6 +469,17 @@ struct Task {
     priority: i64,
     due: String,
     url: String,
+    /// The day the task falls on, `YYYY-MM-DD`, on this machine's clock, and
+    /// empty for a task with no date. `upcoming` heads its days with it.
+    day: String,
+    /// The time it is due, `HH:MM` on this machine's clock, and empty for a
+    /// task due on a day rather than at a time.
+    time: String,
+    /// Whether its date repeats. Closing a repeating task moves it to its
+    /// next date rather than closing it, so the popup offers no undo for one,
+    /// and `postpone` refuses one.
+    recurring: bool,
+    project_id: String,
 }
 
 /// Tasks due today or overdue.
@@ -476,7 +505,11 @@ fn fetch_tasks_with(
     // ?filter=, the v2 spelling: v1 would have rejected every request, the
     // fallback onto v2 would have masked it, and the widget
     // would have worked while never once using the endpoint it claimed to.
-    let data = get("/tasks/filter", &[("query", "today | overdue"), ("lang", "en")])?;
+    //
+    // `limit`, so that the count is of everything due rather than of
+    // Todoist's default page of fifty.
+    let data =
+        get("/tasks/filter", &[("query", "today | overdue"), ("lang", "en"), ("limit", PAGE)])?;
     Ok(normalise(task_array(&data, &["results", "items"])))
 }
 
@@ -505,25 +538,91 @@ fn task_array<'a>(data: &'a Value, keys: &[&str]) -> &'a [Value] {
 
 /// Only the fields the widget renders.
 fn normalise(raw: &[Value]) -> Vec<Task> {
+    normalise_at(raw, local_offset())
+}
+
+/// `normalise`, on a clock `offset` from UTC, so that a test can name it.
+fn normalise_at(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
     raw.iter()
         .filter(|t| t.is_object())
-        .map(|t| Task {
-            id: text_of(t.get("id")),
-            content: text_of(t.get("content")),
-            priority: priority_of(t.get("priority")),
+        .map(|t| {
             // `due` is an object for a dated task, and absent or null for an
-            // undated one. The Python's `t.get("due") or {}` collapsed both to
-            // no date, which is what the empty string here means.
-            due: match t.get("due") {
-                Some(due @ Value::Object(_)) => text_of(due.get("date")),
-                _ => String::new(),
-            },
-            // Todoist marks overdue only by comparing dates; the API does not
-            // flag it, so the filter having matched plus a date before today
-            // is what identifies one -- see `is_overdue`.
-            url: text_of(t.get("url")),
+            // undated one. The Python's `t.get("due") or {}` collapsed both
+            // to no date, which is what the empty string here means.
+            let due = match t.get("due") {
+                Some(due @ Value::Object(_)) => Some(due),
+                _ => None,
+            };
+            let date = due.map(|d| text_of(d.get("date"))).unwrap_or_default();
+            let (day, time) = day_and_time(&date, offset);
+            Task {
+                id: text_of(t.get("id")),
+                content: text_of(t.get("content")),
+                priority: priority_of(t.get("priority")),
+                due: date,
+                // Todoist marks overdue only by comparing dates; the API does
+                // not flag it, so the filter having matched plus a date
+                // before today is what identifies one -- see `is_overdue`.
+                url: text_of(t.get("url")),
+                day,
+                time,
+                recurring: due.and_then(|d| d.get("is_recurring")) == Some(&Value::Bool(true)),
+                project_id: text_of(t.get("project_id")),
+            }
         })
         .collect()
+}
+
+/// When a due date falls on a clock `offset` from UTC: the day, and the time
+/// where it has one.
+///
+/// Todoist sends three shapes (its reference's *Due dates*): a day,
+/// `2026-12-04`; a floating time, `2026-12-04T09:30:00`, which is half past
+/// nine wherever the person is; and a fixed one, `2026-12-03T22:30:00Z`, an
+/// instant in UTC, which is half past nine the next morning in Sydney and
+/// still the evening before in London. The first two are read as written, and
+/// the third is moved to the offset, so that a task fixed to another zone
+/// falls on the day the clock here says.
+///
+/// No date that parses is no day, and a time that does not parse is a day
+/// with no time: either way the task still lists, as one with less to say.
+fn day_and_time(due: &str, offset: UtcOffset) -> (String, String) {
+    let Some(date) = parse_due_date(due) else {
+        return (String::new(), String::new());
+    };
+    let Some(clock) = parse_clock(due) else {
+        return (date_text(date), String::new());
+    };
+    if !due.ends_with('Z') {
+        return (date_text(date), hh_mm(clock));
+    }
+    let local = PrimitiveDateTime::new(date, clock).assume_utc().to_offset(offset);
+    (date_text(local.date()), hh_mm(local.time()))
+}
+
+/// The `HH:MM:SS` after a due value's `T`, where it has one.
+fn parse_clock(due: &str) -> Option<Time> {
+    let chars: Vec<char> = due.chars().collect();
+    if chars.get(10) != Some(&'T') || chars.get(13) != Some(&':') || chars.get(16) != Some(&':') {
+        return None;
+    }
+    let field = |at: usize| -> Option<u8> {
+        let text: String = chars.get(at..at + 2)?.iter().collect();
+        if text.bytes().all(|b| b.is_ascii_digit()) {
+            text.parse().ok()
+        } else {
+            None
+        }
+    };
+    Time::from_hms(field(11)?, field(14)?, field(17)?).ok()
+}
+
+fn date_text(date: Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+}
+
+fn hh_mm(clock: Time) -> String {
+    format!("{:02}:{:02}", clock.hour(), clock.minute())
 }
 
 /// A string field.
@@ -584,10 +683,14 @@ fn local_offset() -> UtcOffset {
     UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC)
 }
 
-/// Whether a task's due date is before today.
+/// Whether the day a task falls on is before today.
+///
+/// The day, not the first ten characters of `due`: for a time fixed to
+/// another zone those are the day in UTC, and a task due at nine this morning
+/// in Sydney is due on yesterday's date there.
 fn is_overdue(task: &Task, today: Date) -> bool {
-    match parse_due_date(&task.due) {
-        Some(due) => due < today,
+    match parse_due_date(&task.day) {
+        Some(day) => day < today,
         None => false,
     }
 }
@@ -634,10 +737,10 @@ fn sort_tasks(tasks: &mut [Task]) {
 }
 
 fn due_sort_key(task: &Task) -> String {
-    if task.due.is_empty() {
+    if task.day.is_empty() {
         "9999".to_string()
     } else {
-        task.due.chars().take(10).collect()
+        task.day.clone()
     }
 }
 
@@ -645,6 +748,9 @@ fn due_sort_key(task: &Task) -> String {
 
 /// What TopBar.qml and TodoistPopup.qml parse. Field order as the Python
 /// printed it.
+///
+/// `upcoming` and `project` print the same object, so that the popup reads
+/// each of its views one way.
 #[derive(Debug, Default, Serialize)]
 struct Status {
     configured: bool,
@@ -668,33 +774,169 @@ fn status_error(error: &ReqError) -> String {
     }
 }
 
-fn cmd_status() -> ExitCode {
+/// Tasks as a view prints them: sorted, counted, and cut to `max`.
+///
+/// Counted over everything given, not over what is sent: the badge says how
+/// much is due, and truncating the list must not quietly change the number
+/// next to the icon.
+fn view(mut tasks: Vec<Task>, today: Date, max: usize) -> Status {
+    sort_tasks(&mut tasks);
+    let count = tasks.len();
+    let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
+    tasks.truncate(max);
+    Status { configured: true, count, overdue, tasks, error: String::new() }
+}
+
+/// Print a view: the tasks `fetch` finds, or why it found none.
+fn print_view(
+    max: usize,
+    fetch: impl FnOnce(&Api, &Token, Date) -> Result<Vec<Task>, ReqError>,
+) -> ExitCode {
     let Some(tok) = token() else {
         return emit::json(&Status::default());
     };
-
-    let mut tasks = match fetch_tasks(&Api::new(), &tok) {
-        Ok(tasks) => tasks,
-        Err(error) => {
-            return emit::json(&Status {
-                configured: true,
-                error: status_error(&error),
-                ..Status::default()
-            })
-        }
-    };
-
-    sort_tasks(&mut tasks);
-
-    // Counted over everything the filter matched, not over the twenty that get
-    // sent: the badge says how much is due, and truncating the list must not
-    // quietly change the number next to the icon.
     let today = today_local();
-    let count = tasks.len();
-    let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
-    tasks.truncate(MAX_TASKS);
+    match fetch(&Api::new(), &tok, today) {
+        Ok(tasks) => emit::json(&view(tasks, today, max)),
+        Err(error) => emit::json(&Status {
+            configured: true,
+            error: status_error(&error),
+            ..Status::default()
+        }),
+    }
+}
 
-    emit::json(&Status { configured: true, count, overdue, tasks, error: String::new() })
+fn cmd_status() -> ExitCode {
+    print_view(MAX_TASKS, |api, tok, _| fetch_tasks(api, tok))
+}
+
+// ── upcoming ─────────────────────────────────────────────────────────────────
+
+/// The tasks of the next `days` days, today the first of them, each with the
+/// day it falls on.
+///
+/// Overdue tasks are left to `status`: the popup's Today view lists them, and
+/// listing them again here would put last week at the top of next week. So
+/// are undated ones, which fall on no day.
+fn cmd_upcoming(days: i64) -> ExitCode {
+    let days = days.clamp(1, MAX_DAYS);
+    print_view(MAX_LISTED, |api, tok, today| {
+        fetch_upcoming_with(today, days, |path, params| api.get(path, tok, params))
+    })
+}
+
+/// The filter that finds the next `days` days.
+///
+/// Todoist's `next N days`, with today joined to it: whether `next N days`
+/// counts today is not something its reference says, and asking for today as
+/// well means the answer holds the whole window either way.
+/// `within_days` then keeps exactly the window, whatever the filter's edges.
+fn upcoming_query(days: i64) -> String {
+    if days <= 1 {
+        "today".to_string()
+    } else {
+        format!("today | next {days} days")
+    }
+}
+
+fn fetch_upcoming_with(
+    today: Date,
+    days: i64,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let query = upcoming_query(days);
+    let data = get("/tasks/filter", &[("query", &query), ("lang", "en"), ("limit", PAGE)])?;
+    Ok(within_days(normalise(task_array(&data, &["results", "items"])), today, days))
+}
+
+/// The tasks that fall on today or one of the `days - 1` days after it.
+fn within_days(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
+    let Some(end) = today.checked_add(time::Duration::days(days)) else {
+        return Vec::new();
+    };
+    tasks
+        .into_iter()
+        .filter(|t| parse_due_date(&t.day).is_some_and(|day| day >= today && day < end))
+        .collect()
+}
+
+// ── projects ─────────────────────────────────────────────────────────────────
+
+/// A project, as the Todoist page and the popup list it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+struct Project {
+    id: String,
+    name: String,
+    /// Todoist's name for the colour, `berry_red` to `taupe`; the shell maps
+    /// it to one of its own.
+    color: String,
+    /// The account's Inbox, where Quick Add puts a task that names no
+    /// project.
+    inbox: bool,
+}
+
+/// What `projects` prints.
+#[derive(Debug, Default, Serialize)]
+struct Projects {
+    configured: bool,
+    projects: Vec<Project>,
+    error: String,
+}
+
+/// The account's projects, in Todoist's order.
+fn cmd_projects() -> ExitCode {
+    let Some(tok) = token() else {
+        return emit::json(&Projects::default());
+    };
+    match Api::new().get("/projects", &tok, &[("limit", PAGE)]) {
+        Ok(data) => emit::json(&Projects {
+            configured: true,
+            projects: projects_of(task_array(&data, &["results"])),
+            error: String::new(),
+        }),
+        Err(error) => emit::json(&Projects {
+            configured: true,
+            error: status_error(&error),
+            ..Projects::default()
+        }),
+    }
+}
+
+fn projects_of(raw: &[Value]) -> Vec<Project> {
+    raw.iter()
+        .filter(|p| p.is_object())
+        .map(|p| Project {
+            id: text_of(p.get("id")),
+            name: text_of(p.get("name")),
+            color: text_of(p.get("color")),
+            // `inbox_project` in v1; `is_inbox_project` was v2's name for it.
+            inbox: [p.get("inbox_project"), p.get("is_inbox_project")]
+                .contains(&Some(&Value::Bool(true))),
+        })
+        .collect()
+}
+
+/// One project's tasks, every one still open in it, dated or not.
+fn cmd_project(project_id: Option<&str>) -> ExitCode {
+    let project_id = project_id.unwrap_or("").trim().to_string();
+    if project_id.is_empty() {
+        return emit::json(&Status {
+            configured: token().is_some(),
+            error: "no project".to_string(),
+            ..Status::default()
+        });
+    }
+    print_view(MAX_LISTED, |api, tok, _| {
+        fetch_project_with(&project_id, |path, params| api.get(path, tok, params))
+    })
+}
+
+fn fetch_project_with(
+    project_id: &str,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let data = get("/tasks", &[("project_id", project_id), ("limit", PAGE)])?;
+    Ok(normalise(task_array(&data, &["results"])))
 }
 
 // ── search ───────────────────────────────────────────────────────────────────
@@ -946,10 +1188,13 @@ fn main() -> ExitCode {
         "add" => cmd_add(&args.rest().join(" ")),
         "search" => cmd_search(&args.rest().join(" ")),
         "check" => cmd_check(),
+        "upcoming" => cmd_upcoming(args.positional_number(0, 7)),
+        "project" => cmd_project(args.positional(0)),
+        "projects" => cmd_projects(),
         other => emit::unknown_command(
             &args.program,
             other,
-            &["status", "complete", "check", "add", "search"],
+            &["status", "complete", "check", "add", "search", "upcoming", "project", "projects"],
         ),
     }
 }
@@ -981,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn the_fetch_asks_v1s_filter_in_v1s_spelling() {
+    fn the_fetch_asks_v1s_filter_in_v1s_spelling_a_page_of_200() {
         let mut asked = Vec::new();
         let tasks = fetch_tasks_with(|path, params| {
             asked.push((
@@ -1003,7 +1248,8 @@ mod tests {
             asked[0].1,
             vec![
                 ("query".to_string(), "today | overdue".to_string()),
-                ("lang".to_string(), "en".to_string())
+                ("lang".to_string(), "en".to_string()),
+                ("limit".to_string(), "200".to_string())
             ]
         );
     }
@@ -1124,12 +1370,15 @@ mod tests {
     }
 
     fn task(due: &str, priority: i64, content: &str) -> Task {
+        let (day, time) = day_and_time(due, UtcOffset::UTC);
         Task {
             id: "1".into(),
             content: content.into(),
             priority,
             due: due.into(),
-            url: String::new(),
+            day,
+            time,
+            ..Task::default()
         }
     }
 
@@ -1219,6 +1468,10 @@ mod tests {
                 priority: 3,
                 due: "2026-08-29".into(),
                 url: "https://app.todoist.com/app/task/8485093748".into(),
+                day: "2026-08-29".into(),
+                time: String::new(),
+                recurring: false,
+                project_id: "ignored".into(),
             }]
         );
     }
@@ -1352,7 +1605,10 @@ mod tests {
     #[test]
     fn task_keys_are_in_the_order_the_python_printed_them() {
         let text = serde_json::to_string(&Task::default()).expect("a plain struct");
-        assert_eq!(text, r#"{"id":"","content":"","priority":0,"due":"","url":""}"#);
+        assert_eq!(
+            text,
+            r#"{"id":"","content":"","priority":0,"due":"","url":"","day":"","time":"","recurring":false,"project_id":""}"#
+        );
     }
 
     #[test]
@@ -1377,6 +1633,170 @@ mod tests {
         assert_eq!(count, 25);
         assert_eq!(overdue, 25);
         assert_eq!(tasks.len(), 20);
+    }
+
+    // ── the day and the time ─────────────────────────────────────────────────
+
+    fn offset(hours: i8) -> UtcOffset {
+        UtcOffset::from_hms(hours, 0, 0).expect("a real offset")
+    }
+
+    #[test]
+    fn a_day_is_its_own_day_with_no_time() {
+        assert_eq!(day_and_time("2026-12-04", offset(10)), ("2026-12-04".into(), String::new()));
+    }
+
+    #[test]
+    fn a_floating_time_is_read_as_written_wherever_the_clock_is() {
+        for hours in [-5, 0, 10] {
+            assert_eq!(
+                day_and_time("2026-12-04T09:30:00.000000", offset(hours)),
+                ("2026-12-04".into(), "09:30".into())
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_time_falls_on_the_day_the_clock_here_says() {
+        // Half past ten at night in UTC is half past eight the next morning
+        // in Sydney's winter, and still half past five that evening in
+        // New York's.
+        let due = "2026-07-03T22:30:00Z";
+        assert_eq!(day_and_time(due, offset(10)), ("2026-07-04".into(), "08:30".into()));
+        assert_eq!(day_and_time(due, offset(-5)), ("2026-07-03".into(), "17:30".into()));
+        assert_eq!(
+            day_and_time("2026-07-03T22:30:00.000000Z", UtcOffset::UTC),
+            ("2026-07-03".into(), "22:30".into())
+        );
+    }
+
+    #[test]
+    fn a_time_that_does_not_parse_leaves_the_day() {
+        for due in
+            ["2026-12-04T9:30:00", "2026-12-04T25:00:00", "2026-12-04 09:30:00", "2026-12-04T"]
+        {
+            assert_eq!(
+                day_and_time(due, offset(10)),
+                ("2026-12-04".into(), String::new()),
+                "{due}"
+            );
+        }
+        assert_eq!(day_and_time("nonsense", offset(10)), (String::new(), String::new()));
+    }
+
+    #[test]
+    fn a_task_says_whether_it_repeats_and_where_it_is() {
+        let raw = serde_json::json!([
+            { "id": "1", "project_id": "p1",
+              "due": { "date": "2026-12-04", "is_recurring": true, "string": "every day" } },
+            { "id": "2", "due": { "date": "2026-12-04", "is_recurring": false } },
+            { "id": "3", "due": { "date": "2026-12-04", "is_recurring": "yes" } },
+            { "id": "4" },
+        ]);
+        let tasks = normalise_at(task_array(&raw, &["results"]), offset(10));
+        assert_eq!(
+            tasks.iter().map(|t| t.recurring).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(tasks[0].project_id, "p1");
+        assert_eq!(tasks[3].project_id, "");
+    }
+
+    #[test]
+    fn overdue_is_read_from_the_day_not_the_utc_date() {
+        // Due at half past eight this morning in Sydney: the UTC date is
+        // yesterday's, and the task is not late.
+        let raw = serde_json::json!([{ "id": "1", "due": { "date": "2026-07-03T22:30:00Z" } }]);
+        let tasks = normalise_at(task_array(&raw, &["results"]), offset(10));
+        assert!(!is_overdue(&tasks[0], date(2026, 7, 4)));
+        assert!(is_overdue(&tasks[0], date(2026, 7, 5)));
+    }
+
+    // ── views ────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn upcoming_asks_for_today_and_the_next_days() {
+        assert_eq!(upcoming_query(1), "today");
+        assert_eq!(upcoming_query(7), "today | next 7 days");
+        let mut asked = Vec::new();
+        let _ = fetch_upcoming_with(date(2026, 12, 3), 3, |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(serde_json::json!({ "results": [] }))
+        });
+        assert_eq!(
+            asked,
+            [
+                r#"/tasks/filter [("query", "today | next 3 days"), ("lang", "en"), ("limit", "200")]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn upcoming_keeps_exactly_its_window() {
+        let today = date(2026, 12, 3);
+        let tasks = vec![
+            task("2026-12-02", 1, "yesterday"),
+            task("2026-12-03", 1, "today"),
+            task("2026-12-05T08:00:00", 1, "the day after tomorrow"),
+            task("2026-12-09", 1, "the seventh day"),
+            task("2026-12-10", 1, "the eighth day"),
+            task("", 1, "no date"),
+        ];
+        let kept = within_days(tasks, today, 7);
+        assert_eq!(
+            kept.iter().map(|t| t.content.as_str()).collect::<Vec<_>>(),
+            ["today", "the day after tomorrow", "the seventh day"]
+        );
+        assert!(within_days(vec![task("2026-12-04", 1, "x")], today, 1).is_empty());
+    }
+
+    #[test]
+    fn a_project_is_asked_for_by_its_id_a_page_of_200() {
+        let mut asked = Vec::new();
+        let _ = fetch_project_with("6Jf8VQXxpwv56VQ7", |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(serde_json::json!({ "results": [] }))
+        });
+        assert_eq!(asked, [r#"/tasks [("project_id", "6Jf8VQXxpwv56VQ7"), ("limit", "200")]"#]);
+    }
+
+    #[test]
+    fn a_view_counts_everything_and_lists_its_most() {
+        let tasks: Vec<Task> =
+            (0..60).map(|i| task("2026-12-04", 1, &format!("t{i:02}"))).collect();
+        let shown = view(tasks, date(2026, 12, 3), MAX_LISTED);
+        assert_eq!((shown.count, shown.overdue, shown.tasks.len()), (60, 0, 50));
+        assert!(shown.configured);
+    }
+
+    #[test]
+    fn projects_are_four_keys_the_inbox_marked() {
+        let raw = serde_json::json!([
+            { "id": "p0", "name": "Inbox", "color": "grey", "inbox_project": true, "child_order": 0 },
+            { "id": "p1", "name": "Home", "color": "berry_red", "inbox_project": false },
+            "nonsense",
+            { "id": "p2", "name": "Old", "color": "blue", "is_inbox_project": true },
+        ]);
+        let projects = projects_of(task_array(&raw, &["results"]));
+        assert_eq!(projects.len(), 3);
+        assert_eq!(
+            projects[1],
+            Project {
+                id: "p1".into(),
+                name: "Home".into(),
+                color: "berry_red".into(),
+                inbox: false
+            }
+        );
+        assert!(projects[0].inbox && projects[2].inbox);
+        assert_eq!(
+            serde_json::to_string(&Project::default()).expect("a plain struct"),
+            r#"{"id":"","name":"","color":"","inbox":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Projects::default()).expect("a plain struct"),
+            r#"{"configured":false,"projects":[],"error":""}"#
+        );
     }
 
     // ── quick add ────────────────────────────────────────────────────────────
