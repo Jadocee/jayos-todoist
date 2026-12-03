@@ -3,3 +3,5 @@
 configured
 projects
 error
+stale
+cached_at

@@ -12,14 +12,14 @@ program's code, read and not run.
 
 | Verb | Asks Todoist | Prints |
 |---|---|---|
-| `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error}` |
+| `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error, stale, cached_at}` |
 | `complete <id>` | `POST /api/v1/tasks/<id>/close` | `{"ok": true}`, or `{"ok": false, "error": ...}` and exit 1 |
 | `add [--project=<id>] <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}`, then `POST /api/v1/tasks/<new id>/move` with `{"project_id": ...}` where the text names no project | the same envelope, and `message` where the move did not happen |
 | `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
 | `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
 | `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
 | `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |
-| `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error}` |
+| `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error, stale, cached_at}` |
 | `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
 | `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date | the same envelope |
 
@@ -72,8 +72,9 @@ here makes the thread outlive a request, so the race itself has not run.
 and counted as `status` is and cut to fifty. `projects` lists the account's
 projects, each `{id, name, color, inbox}`: `color` is Todoist's name for it,
 and `inbox` marks the Inbox, where Quick Add puts a task that names no
-project. **Run**: the stand-in's cases. **Read**: the fields, from the
-reference's *Projects*.
+project. A project's id is held to what a task's is (below) before anything
+is sent, and one that is not an id is `"not a project id"`. **Run**: the
+stand-in's cases. **Read**: the fields, from the reference's *Projects*.
 
 **`status` exits 0 even when it failed.** The shell polls it and reads
 `error` out of the document: `"unauthorised"` for a 401 or 403, `"http
@@ -137,6 +138,47 @@ Without `--project`, the answer to the add is not read, as before. **Run**:
 the stand-in's cases of each. **Read**: that Quick Add takes no project
 field, and that its answer is the new task, from the reference's *Quick
 Add* and *Move Task*.
+
+## Offline
+
+**The last good answer is kept, and shown marked.** Each answer `status`,
+`upcoming`, `project` and `projects` read from Todoist is kept as it was
+printed, with `cached_at`, the moment it was read, under
+`$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/` where that is
+unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
+`project-<id>.json` and `projects.json`, each 0600 in a directory of 0700.
+Where Todoist cannot be asked -- nothing answers, an answer is cut short or
+is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
+5xx -- the view prints that answer again with `stale` true, `cached_at`
+saying when it was read, and `error` saying why this one was not, so that a
+reader that knows only the first five keys says the reason over the tasks,
+as it always did. A refused token, and any other 4xx, are said as they are
+with nothing served over them: the first needs the person, and a project
+that is gone is not to be shown as if it were there. The file holds the
+tasks' titles and nothing of the token, and is written beside its place and
+renamed over it, so a reader never finds half of one. A link at the
+directory's name, or a directory of another account's, is not used, and one
+open to other accounts is closed to them. An answer is kept cut to its view's
+length and served as it was read, counts and all: the marker is what says
+how old it is. It is not tied to an account, so a token changed while
+Todoist cannot be reached shows the last account's answer, marked, until
+Todoist answers. **Run**: `tests/shell/test-api.sh` over each failure that
+serves it and each that does not, the file's mode and contents, each view's
+file, a link, an open directory, a relative `XDG_CACHE_HOME` and a file that
+does not read; and the unit tests of which failures serve it.
+
+**A change made offline is not queued.** `complete`, `add`, `reopen` and
+`postpone` that cannot reach Todoist fail, and say so, rather than being kept
+to send later. A write that failed may still have run, since a deadline that
+passed after the request went says nothing of whether Todoist acted on it,
+and the REST endpoints these verbs use have nothing that makes sending one
+again safe: Todoist's reference says the API ignores `X-Request-Id`, and
+that a retry runs once only as a Sync command, by its command UUID. A close
+sent twice moves a repeating task on by two dates, and an add sent twice
+makes two tasks. Queuing safely would mean making every change a second
+way, through Sync commands whose UUIDs are kept until they are answered, for
+the minutes a network is down. **Read**: the reference's *Request IDs* and
+*Command UUID*.
 
 ## The token
 

@@ -79,21 +79,23 @@ echo "no token: the shapes the shell reads"
 printf '{}\n' > "$SETTINGS"
 ST=$(run status)
 check "status answers that nothing is configured, and succeeds" \
-    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run)
 check "and no verb at all is status" \
-    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run search milk)
 check "search answers an empty list, and succeeds" "0|[]" "$ST|$(cat "$WORK/out")"
 ST=$(run upcoming)
 check "upcoming answers as status does" \
-    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run project 6Jf8VQXxpwv56VQ7)
 check "and so does project" \
-    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}' "$ST|$(cat "$WORK/out")"
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 ST=$(run projects)
 check "projects answers that nothing is configured, with no projects" \
-    '0|{"configured":false,"projects":[],"error":""}' "$ST|$(cat "$WORK/out")"
+    '0|{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+check "and with no token, nothing is kept: no cache is made" "none" \
+    "$(if [[ -e "$WORK/home/.cache" ]]; then echo made; else echo none; fi)"
 ST=$(run complete 6X7rM8997g3RQmvh)
 check "complete fails with the reason in the envelope" '1|false|no token configured' \
     "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"

@@ -46,18 +46,24 @@
 //! house convention of an `{"ok": ...}` envelope where the Python printed
 //! nothing at all.
 //!
+//! The last good answer of each view is kept, 0600, under
+//! `$XDG_CACHE_HOME/jayos-todoist`, and printed marked `stale` when Todoist
+//! cannot be asked; `keep` and `passing` say what is kept and when it is
+//! served. Nothing of the token is in it.
+//!
 //! `status` exits zero even when it failed. That is not an oversight in the
 //! port: the QML polls it on a timer and reads `error` out of the document, and
 //! a non-zero exit would tell it nothing it does not already have.
 
 use jayos_todoist::support::{cli::Args, emit, paths};
-use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::fmt;
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -465,8 +471,10 @@ fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
 ///
 /// The five keys the Python printed come first, as they were; the four after
 /// them were added since, and a reader that knows only the five reads the
-/// same five it always did.
-#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+/// same five it always did. Read back from the cache, a key missing from an
+/// older file is its default.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct Task {
     id: String,
     content: String,
@@ -668,9 +676,10 @@ fn priority_of(value: Option<&Value>) -> i64 {
 
 /// The local clock: its offset from UTC, and today's date by it.
 ///
-/// Today in the timezone the user lives in, as `date.today()` in the Python
-/// was: a task due today becomes overdue at local midnight, and using UTC
-/// would paint an evening's tasks red for everyone west of Greenwich.
+/// Today on this machine's clock, as `date.today()` in the Python was: a task
+/// due today becomes overdue at local midnight, and using UTC would paint an
+/// evening's tasks red for everyone west of Greenwich. `now` is the same
+/// reading, which `cached_at` and `due-soon`'s window are said against.
 ///
 /// READ ONCE, FIRST THING IN `main`, before any request. `current_local_offset`
 /// refuses to answer while the process has more than one thread -- time
@@ -689,12 +698,14 @@ fn priority_of(value: Option<&Value>) -> i64 {
 struct Clock {
     offset: UtcOffset,
     today: Date,
+    now: OffsetDateTime,
 }
 
 impl Clock {
     fn read() -> Clock {
         let offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-        Clock { offset, today: OffsetDateTime::now_utc().to_offset(offset).date() }
+        let now = OffsetDateTime::now_utc().to_offset(offset);
+        Clock { offset, today: now.date(), now }
     }
 }
 
@@ -766,13 +777,27 @@ fn due_sort_key(task: &Task) -> String {
 ///
 /// `upcoming` and `project` print the same object, so that the popup reads
 /// each of its views one way.
-#[derive(Debug, Default, Serialize)]
+///
+/// The two keys after `error` were added since, and say whether the tasks
+/// are the last good answer rather than this one. A stale answer keeps
+/// `error` as the reason Todoist could not be asked: a reader that knows
+/// only the five keys says that reason, as it always did, over the tasks it
+/// is given, and the setup's check that the token works is not answered by
+/// a copy.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Status {
     configured: bool,
     count: usize,
     overdue: usize,
     tasks: Vec<Task>,
     error: String,
+    /// The tasks, counts and all, are the last good answer, as it was read:
+    /// Todoist could not be asked, and `error` says why.
+    stale: bool,
+    /// When a stale answer was read from Todoist, RFC 3339 on this machine's
+    /// clock, to the second; empty for an answer read now.
+    cached_at: String,
 }
 
 /// The `error` string for a failed request.
@@ -780,7 +805,7 @@ struct Status {
 /// Three values, and the popup branches on the first: "unauthorised" gets
 /// "the token was rejected", anything else non-empty gets "Todoist is
 /// unreachable". Being offline is not a configuration problem, so it does not
-/// get the "no API token" message the user cannot act on.
+/// get the "no API token" message, which nothing done here would answer.
 fn status_error(error: &ReqError) -> String {
     match error {
         ReqError::Http(401) | ReqError::Http(403) => "unauthorised".to_string(),
@@ -799,30 +824,43 @@ fn view(mut tasks: Vec<Task>, today: Date, max: usize) -> Status {
     let count = tasks.len();
     let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
     tasks.truncate(max);
-    Status { configured: true, count, overdue, tasks, error: String::new() }
+    Status { configured: true, count, overdue, tasks, ..Status::default() }
 }
 
-/// Print a view: the tasks `fetch` finds, or why it found none.
+/// Print a view: the tasks `fetch` finds, kept under `kept_as` as the last
+/// good answer; or, where Todoist could not be asked, the last good answer
+/// marked stale; or why it found none.
 fn print_view(
     max: usize,
     clock: Clock,
+    kept_as: &str,
     fetch: impl FnOnce(&Api, &Token) -> Result<Vec<Task>, ReqError>,
 ) -> ExitCode {
     let Some(tok) = token() else {
         return emit::json(&Status::default());
     };
     match fetch(&Api::new(), &tok) {
-        Ok(tasks) => emit::json(&view(tasks, clock.today, max)),
-        Err(error) => emit::json(&Status {
-            configured: true,
-            error: status_error(&error),
-            ..Status::default()
-        }),
+        Ok(tasks) => {
+            let shown = view(tasks, clock.today, max);
+            keep(kept_as, &shown, clock.now);
+            emit::json(&shown)
+        }
+        Err(error) => {
+            let reason = status_error(&error);
+            match served::<Status>(kept_as, &error) {
+                Some(last) => {
+                    emit::json(&Status { configured: true, error: reason, stale: true, ..last })
+                }
+                None => {
+                    emit::json(&Status { configured: true, error: reason, ..Status::default() })
+                }
+            }
+        }
     }
 }
 
 fn cmd_status(clock: Clock) -> ExitCode {
-    print_view(MAX_TASKS, clock, |api, tok| fetch_tasks(api, tok, clock.offset))
+    print_view(MAX_TASKS, clock, "status.json", |api, tok| fetch_tasks(api, tok, clock.offset))
 }
 
 // ── upcoming ─────────────────────────────────────────────────────────────────
@@ -835,7 +873,7 @@ fn cmd_status(clock: Clock) -> ExitCode {
 /// are undated ones, which fall on no day.
 fn cmd_upcoming(days: i64, clock: Clock) -> ExitCode {
     let days = days.clamp(1, MAX_DAYS);
-    print_view(MAX_LISTED, clock, |api, tok| {
+    print_view(MAX_LISTED, clock, &format!("upcoming-{days}.json"), |api, tok| {
         fetch_upcoming_with(clock, days, |path, params| api.get(path, tok, params))
     })
 }
@@ -879,7 +917,8 @@ fn within_days(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
 // ── projects ─────────────────────────────────────────────────────────────────
 
 /// A project, as the Todoist page and the popup list it.
-#[derive(Debug, Default, Clone, PartialEq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct Project {
     id: String,
     name: String,
@@ -891,30 +930,46 @@ struct Project {
     inbox: bool,
 }
 
-/// What `projects` prints.
-#[derive(Debug, Default, Serialize)]
+/// What `projects` prints, with `stale` and `cached_at` as `Status` has
+/// them.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct Projects {
     configured: bool,
     projects: Vec<Project>,
     error: String,
+    stale: bool,
+    cached_at: String,
 }
 
-/// The account's projects, in Todoist's order.
-fn cmd_projects() -> ExitCode {
+/// The account's projects, in Todoist's order, kept as `status` keeps its
+/// tasks: the page's choice of a default project and the popup's list of
+/// projects are still there to choose from offline.
+fn cmd_projects(clock: Clock) -> ExitCode {
     let Some(tok) = token() else {
         return emit::json(&Projects::default());
     };
     match Api::new().get("/projects", &tok, &[("limit", PAGE)]) {
-        Ok(data) => emit::json(&Projects {
-            configured: true,
-            projects: projects_of(task_array(&data, &["results"])),
-            error: String::new(),
-        }),
-        Err(error) => emit::json(&Projects {
-            configured: true,
-            error: status_error(&error),
-            ..Projects::default()
-        }),
+        Ok(data) => {
+            let listed = Projects {
+                configured: true,
+                projects: projects_of(task_array(&data, &["results"])),
+                ..Projects::default()
+            };
+            keep("projects.json", &listed, clock.now);
+            emit::json(&listed)
+        }
+        Err(error) => {
+            let reason = status_error(&error);
+            match served::<Projects>("projects.json", &error) {
+                Some(last) => {
+                    emit::json(&Projects { configured: true, error: reason, stale: true, ..last })
+                }
+                None => {
+                    emit::json(&Projects { configured: true, error: reason, ..Projects::default() })
+                }
+            }
+        }
     }
 }
 
@@ -933,16 +988,20 @@ fn projects_of(raw: &[Value]) -> Vec<Project> {
 }
 
 /// One project's tasks, every one still open in it, dated or not.
+///
+/// An id is held to what `task_id_ok` takes, as a task's is, before anything
+/// is sent: it names the file the answer is kept in.
 fn cmd_project(project_id: Option<&str>, clock: Clock) -> ExitCode {
     let project_id = project_id.unwrap_or("").trim().to_string();
-    if project_id.is_empty() {
+    if !task_id_ok(&project_id) {
         return emit::json(&Status {
             configured: token().is_some(),
-            error: "no project".to_string(),
+            error: if project_id.is_empty() { "no project" } else { "not a project id" }
+                .to_string(),
             ..Status::default()
         });
     }
-    print_view(MAX_LISTED, clock, |api, tok| {
+    print_view(MAX_LISTED, clock, &format!("project-{project_id}.json"), |api, tok| {
         fetch_project_with(&project_id, clock.offset, |path, params| api.get(path, tok, params))
     })
 }
@@ -954,6 +1013,145 @@ fn fetch_project_with(
 ) -> Result<Vec<Task>, ReqError> {
     let data = get("/tasks", &[("project_id", project_id), ("limit", PAGE)])?;
     Ok(normalise(task_array(&data, &["results"]), offset))
+}
+
+// ── the last good answer ─────────────────────────────────────────────────────
+
+/// The cache directory's name, under `$XDG_CACHE_HOME` or `~/.cache`.
+const CACHE_NAME: &str = "jayos-todoist";
+
+/// Where the last good answers are kept: `$XDG_CACHE_HOME/jayos-todoist`,
+/// or `~/.cache/jayos-todoist` where that is unset, empty or relative, which
+/// the XDG base directory specification says is to be ignored.
+///
+/// A cache and not state: deleted, the next answer makes it again, and all
+/// that is lost is what would have been shown offline in between.
+fn cache_dir() -> PathBuf {
+    cache_dir_from(env::var_os("XDG_CACHE_HOME"), &paths::home())
+}
+
+fn cache_dir_from(xdg: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
+    match xdg {
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir).join(CACHE_NAME),
+        _ => home.join(".cache").join(CACHE_NAME),
+    }
+}
+
+/// The cache directory, where it is this account's own: a directory, not a
+/// link, owned by this account, and closed to every other one, which is
+/// made so where it is not. Made 0700 first where `make` is set and it is
+/// missing. `None`, said on stderr, where it cannot be had: nothing is then
+/// kept or served, and the answer is printed as it would have been.
+///
+/// The tasks' titles are what is kept, and they are as private as the
+/// account: a directory another account could read, or one a link points
+/// somewhere else, is not where they go.
+fn private_dir(make: bool) -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let dir = cache_dir();
+    if make {
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    }
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != euid {
+        eprintln!(
+            "jayos-todoist: {} is not a directory of this account's, so nothing is kept there",
+            dir.display()
+        );
+        return None;
+    }
+    if meta.mode() & 0o077 != 0
+        && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
+    {
+        eprintln!(
+            "jayos-todoist: {} is open to other accounts, so nothing is kept there",
+            dir.display()
+        );
+        return None;
+    }
+    Some(dir)
+}
+
+/// Keep `answer` under `name` as the last good one, with `cached_at` set to
+/// `read_at`: 0600, and written beside the file and renamed over it, so that
+/// a reader finds the last answer or this one and never half of one. A file
+/// that cannot be written is said on stderr and changes nothing else: the
+/// answer is printed all the same.
+///
+/// What is kept is what was printed, cut to the view's length: an answer
+/// served from here is that one, counts and all, as it was read, and its
+/// marker is what says how old it is.
+fn keep(name: &str, answer: &impl Serialize, read_at: OffsetDateTime) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(dir) = private_dir(true) else {
+        return;
+    };
+    let Ok(mut value) = serde_json::to_value(answer) else {
+        return;
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.insert("cached_at".to_string(), Value::String(rfc3339(read_at)));
+    }
+    let path = dir.join(name);
+    let beside = dir.join(format!(".{name}.{}", std::process::id()));
+    let written = (|| -> io::Result<()> {
+        // A file left at this name by an earlier run of the same pid is ours.
+        let _ = fs::remove_file(&beside);
+        let mut file =
+            fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside)?;
+        file.write_all(value.to_string().as_bytes())?;
+        fs::rename(&beside, &path)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&beside);
+        eprintln!("jayos-todoist: could not keep the answer in {}: {e}", path.display());
+    }
+}
+
+/// The last good answer under `name`, where `error` lets it stand and there
+/// is one to read.
+fn served<T: DeserializeOwned>(name: &str, error: &ReqError) -> Option<T> {
+    if !passing(error) {
+        return None;
+    }
+    let text = fs::read_to_string(private_dir(false)?.join(name)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Whether a failure leaves the last good answer standing: Todoist not
+/// reached, an answer that did not arrive whole or was not JSON -- a captive
+/// portal's page among them -- too many requests, or a fault on Todoist's
+/// side. Each says nothing of the tasks.
+///
+/// A refused token is said as it is, with nothing served over it: the
+/// person has to act, and a copy of the list would hide that. So is any
+/// other refusal of the request itself, a project that is gone among them,
+/// whose tasks are not to be shown as if it were there.
+fn passing(error: &ReqError) -> bool {
+    match error {
+        ReqError::Unreachable(_) | ReqError::BadBody(_) => true,
+        ReqError::Http(code) => *code == 429 || *code >= 500,
+    }
+}
+
+/// A moment as RFC 3339, to the second and with its offset, which is what
+/// `cached_at` says and what JavaScript's `Date` reads.
+fn rfc3339(at: OffsetDateTime) -> String {
+    let (hours, minutes, _) = at.offset().as_hms();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{}{:02}:{:02}",
+        at.year(),
+        u8::from(at.month()),
+        at.day(),
+        at.hour(),
+        at.minute(),
+        at.second(),
+        if at.offset().is_negative() { '-' } else { '+' },
+        hours.unsigned_abs(),
+        minutes.unsigned_abs()
+    )
 }
 
 // ── search ───────────────────────────────────────────────────────────────────
@@ -1374,7 +1572,7 @@ fn main() -> ExitCode {
         "check" => cmd_check(clock),
         "upcoming" => cmd_upcoming(args.positional_number(0, 7), clock),
         "project" => cmd_project(args.positional(0), clock),
-        "projects" => cmd_projects(),
+        "projects" => cmd_projects(clock),
         "reopen" => cmd_reopen(args.positional(0)),
         // The words after the id, joined, so that `postpone <id> next week`
         // reads as it is typed.
@@ -1823,7 +2021,10 @@ mod tests {
     #[test]
     fn status_keys_are_in_the_order_the_python_printed_them() {
         let text = serde_json::to_string(&Status::default()).expect("a plain struct");
-        assert_eq!(text, r#"{"configured":false,"count":0,"overdue":0,"tasks":[],"error":""}"#);
+        assert_eq!(
+            text,
+            r#"{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}"#
+        );
     }
 
     #[test]
@@ -1943,7 +2144,8 @@ mod tests {
         assert_eq!(upcoming_query(1), "today");
         assert_eq!(upcoming_query(7), "today | next 7 days");
         let mut asked = Vec::new();
-        let clock = Clock { offset: UtcOffset::UTC, today: date(2026, 12, 3) };
+        let today = date(2026, 12, 3);
+        let clock = Clock { offset: UtcOffset::UTC, today, now: today.midnight().assume_utc() };
         let _ = fetch_upcoming_with(clock, 3, |path, params| {
             asked.push(format!("{path} {params:?}"));
             Ok(serde_json::json!({ "results": [] }))
@@ -2020,8 +2222,66 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&Projects::default()).expect("a plain struct"),
-            r#"{"configured":false,"projects":[],"error":""}"#
+            r#"{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}"#
         );
+    }
+
+    // ── the last good answer ─────────────────────────────────────────────────
+
+    #[test]
+    fn the_cache_is_under_xdg_cache_home_where_that_is_absolute() {
+        let home = Path::new("/home/someone");
+        assert_eq!(
+            cache_dir_from(Some("/var/cache/them".into()), home),
+            PathBuf::from("/var/cache/them/jayos-todoist")
+        );
+        for xdg in [None, Some("".into()), Some("relative/cache".into())] {
+            assert_eq!(
+                cache_dir_from(xdg, home),
+                PathBuf::from("/home/someone/.cache/jayos-todoist")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_failure_that_says_nothing_of_the_tasks_serves_the_last_answer() {
+        for error in [
+            ReqError::Unreachable("URLError"),
+            ReqError::Unreachable("TimeoutError"),
+            ReqError::BadBody("IncompleteRead"),
+            ReqError::BadBody("JSONDecodeError"),
+        ] {
+            assert!(passing(&error), "{error:?}");
+        }
+        for code in [429, 500, 502, 503, 504] {
+            assert!(passing(&ReqError::Http(code)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 410, 422] {
+            assert!(!passing(&ReqError::Http(code)), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_moment_is_said_to_the_second_with_its_offset() {
+        let at = date(2026, 12, 3).with_hms(9, 5, 7).expect("a real time");
+        assert_eq!(rfc3339(at.assume_offset(offset(10))), "2026-12-03T09:05:07+10:00");
+        assert_eq!(rfc3339(at.assume_offset(UtcOffset::UTC)), "2026-12-03T09:05:07+00:00");
+        let newfoundland = UtcOffset::from_hms(-3, -30, 0).expect("a real offset");
+        assert_eq!(rfc3339(at.assume_offset(newfoundland)), "2026-12-03T09:05:07-03:30");
+    }
+
+    #[test]
+    fn a_kept_answer_reads_back_and_an_older_one_takes_defaults() {
+        let shown = view(vec![task("2026-12-03", 4, "file the return")], date(2026, 12, 3), 20);
+        let text = serde_json::to_string(&shown).expect("a plain struct");
+        let back: Status = serde_json::from_str(&text).expect("what was printed reads back");
+        assert_eq!((back.count, back.tasks.len(), back.stale), (1, 1, false));
+        assert_eq!(back.tasks[0].content, "file the return");
+        let older: Status = serde_json::from_str(
+            r#"{"configured":true,"count":2,"tasks":[{"id":"7","content":"x"}]}"#,
+        )
+        .expect("five keys read");
+        assert_eq!((older.count, older.cached_at.as_str(), older.tasks[0].priority), (2, "", 0));
     }
 
     // ── reopen and postpone ──────────────────────────────────────────────────

@@ -17,9 +17,9 @@
 # tasks prints; projects-keys.txt and project-keys.txt from the two structs
 # `projects` prints; reply-keys.txt from the envelope src/support/emit.rs
 # prints for the verbs that change something; runtime.txt from what the
-# program reads -- the
-# environment's overrides, the token file under the config root and the
-# settings key; and steps.txt from packaging/steps.sh's dispatch.
+# program reads and writes -- the environment's overrides, the token file
+# under the config root, the settings key and the cache directory; and
+# steps.txt from packaging/steps.sh's dispatch.
 #
 # files.txt is the other kind: a promise, written by hand, of where the
 # package puts things, which JayOS reads to know where the command is.
@@ -87,14 +87,17 @@ replies() { # replies <emit.rs>
         | grep -oE '"[a-z_]+": ' | tr -d '": ' | awk '!seen[$0]++'
 }
 
-# What the program reads, in the order the code names it: each environment
-# override, the token file under the config root, and the settings key.
+# What the program reads and writes, in the order the code names it: each
+# environment override, the token file under the config root, the settings
+# key, and the directory under the cache root its last good answers are kept
+# in, which CACHE_NAME names.
 runtime() { # runtime <file>
     local text
     text=$(code "$1")
     sed -n -E 's/.*env::var_os\("([A-Z_]+)"\).*/env \1/p' <<<"$text"
     sed -n -E 's/.*paths::config_root\(\)\.join\("([^"]+)"\).*/reads $CONFIG\/\1/p' <<<"$text"
     sed -n -E 's/.*settings\.get\("([A-Za-z]+)"\).*/reads $SETTINGS \1/p' <<<"$text"
+    sed -n -E 's/^const CACHE_NAME: &str = "([^"]+)";$/writes $CACHE\/\1\//p' <<<"$text"
 }
 
 generate() { # generate <dir>
@@ -114,6 +117,7 @@ generate() { # generate <dir>
     reads=$(runtime "$MAIN")
     grep -q '^reads \$CONFIG/' <<<"$reads" || die "read no token file from src/bin/jayos-todoist.rs"
     grep -q '^reads \$SETTINGS ' <<<"$reads" || die "read no settings key from src/bin/jayos-todoist.rs"
+    grep -q '^writes \$CACHE/' <<<"$reads" || die "read no cache directory from src/bin/jayos-todoist.rs"
     steps=$(sed -n -E 's/^    ([a-z]+)\)[[:space:]]+step_[a-z]+.*;;$/\1/p' "$STEPS")
     [[ -n "$steps" ]] || die "read no verbs from packaging/steps.sh's dispatch"
 
@@ -135,12 +139,14 @@ generate() { # generate <dir>
     { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say." \
           "success, success_with and failure in src/support/emit.rs"
       printf '%s\n' "$replies"; } > "$dir/reply-keys.txt"
-    { header "What jayos-todoist reads, one a line as <kind> <what>: env, an override it honours; reads, a file, or a key of one." \
+    { header "What jayos-todoist reads and writes, one a line as <kind> <what>: env, an override it honours; reads, a file, or a key of one; writes, a directory of its own." \
           "src/bin/jayos-todoist.rs"
       printf '%s\n' "# \$CONFIG is \$XDG_CONFIG_HOME, or ~/.config; \$SETTINGS is the shell's settings.json, where JayOS's"
       printf '%s\n' "# paths.sh and Paths.qml put it. The token file wins over the key, and QS_TODOIST_TOKEN_FILE"
       printf '%s\n' "# and QS_SETTINGS stand in for the two paths. JAYOS_TODOIST_API points every request at a"
       printf '%s\n' "# stand-in Todoist on this machine, for the package's own tests; JayOS never sets it."
+      printf '%s\n' "# \$CACHE is \$XDG_CACHE_HOME where it is absolute, or ~/.cache; the directory is 0700 and"
+      printf '%s\n' "# holds the last good answer of each view, 0600, and nothing of the token."
       printf '%s\n' "$reads"; } > "$dir/runtime.txt"
     { header "The verbs of packaging/steps.sh, which JayOS's recipe calls, with their arguments." \
           "packaging/steps.sh's dispatch"

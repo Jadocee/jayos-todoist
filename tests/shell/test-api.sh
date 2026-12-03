@@ -25,6 +25,8 @@
 # Every case runs with a home, a config root, a cache and a settings file of
 # its own, with TZ=UTC so that "today" is the day `date -u` names, and with
 # nothing else of the environment: no proxy, and no token of the machine's.
+# The cache outlives a case, as it outlives a run on a machine: a case that
+# needs none says `forget` first.
 
 set -uo pipefail
 
@@ -108,12 +110,14 @@ scenario() { # scenario <json>
 }
 
 EXTRA=()
+# From inside WORK, so that a relative path the program wrongly took lands
+# there, where a case can look for it, and never in the checkout.
 run() { # run <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
     : > "$WORK/requests.jsonl"
-    env -i PATH="$PATH" HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" \
+    (cd "$WORK" && env -i PATH="$PATH" HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" \
         XDG_CACHE_HOME="$WORK/cache" XDG_RUNTIME_DIR="$WORK/runtime" QS_SETTINGS="$SETTINGS" \
         TZ=UTC JAYOS_TODOIST_API="$API" ${EXTRA[@]+"${EXTRA[@]}"} \
-        "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
+        "$BIN" "$@" >"$WORK/out" 2>"$WORK/err")
     echo $?
 }
 asked() { jq -s 'length' "$WORK/requests.jsonl"; }
@@ -128,6 +132,8 @@ leaked() {
         "$WORK/requests.jsonl" >/dev/null && where+=" a URL"
     echo "${where:- nowhere}"
 }
+KEPT="$WORK/cache/jayos-todoist"
+forget() { rm -rf "${KEPT:?}"; }
 
 task() { # task <id> <content> <priority> <due date, or "">
     if [[ -z "$4" ]]; then
@@ -204,6 +210,7 @@ echo "status: each way a request fails"
 for c in "401|unauthorised" "403|unauthorised" "500|http 500" "404|http 404"; do
     code=${c%%|*}
     scenario "$(answer 'GET /api/v1/tasks/filter' "$code" '{"error": "no"}')"
+    forget
     ST=$(run status)
     check "a $code is \"${c#*|}\", configured, with no tasks, and exits 0" "0|true|${c#*|}|0|0" \
         "$ST|$(out .configured)|$(out .error)|$(out .count)|$(out '.tasks | length')"
@@ -268,7 +275,7 @@ check "with no number it is seven days, today among them, a page of 200" "0|1|to
 check "keeping today to the sixth day after it, by day: the overdue, the undated and the eighth day left out" \
     "u1 u6 u2 u3|4|0" "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
 check "each with the day it falls on" "$TODAY $TOMORROW" "$(out '[.tasks[0:2][].day] | join(" ")')"
-check "in status's shape" "configured,count,overdue,tasks,error" "$(out 'keys_unsorted | join(",")')"
+check "in status's shape" "configured,count,overdue,tasks,error,stale,cached_at" "$(out 'keys_unsorted | join(",")')"
 run upcoming 3 >/dev/null
 check "upcoming 3 asks for three days, and keeps them" "today | next 3 days|u1 u6" \
     "$(first '.query.query[0]')|$(out '[.tasks[].id] | join(" ")')"
@@ -298,6 +305,7 @@ check "and prints each as four keys, in Todoist's order, the Inbox marked" \
     "$(out .configured)|$(out .error)|$(out '[.projects[] | [.id, .name, .color, (.inbox | tostring)] | join(",")] | join("|")')"
 check "  four and no more" "id,name,color,inbox" "$(out '.projects[0] | keys_unsorted | join(",")')"
 scenario "$(answer 'GET /api/v1/projects' 500 '{}')"
+forget
 ST=$(run projects)
 check "a failure says why, with no projects" "0|true|http 500|0" \
     "$ST|$(out .configured)|$(out .error)|$(out '.projects | length')"
@@ -493,6 +501,114 @@ check "  saying why on stderr" "1" "$(grep -c 'past the request.s deadline' "$WO
 scenario '{"POST /api/v1/tasks/t1/close": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 204}]}'
 ST=$(run complete t1)
 check "a close refused with 429 is sent again, once" "0|true|2" "$ST|$(out .ok)|$(asked)"
+
+echo
+echo "the last good answer, kept and served"
+forget
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
+ST=$(run status)
+check "a good answer is printed as read: not stale, and no cached_at" "0|false||" \
+    "$ST|$(out .stale)|$(out .cached_at)|$(out .error)"
+check "  and kept, 0600, in a directory of 0700" "700|600" \
+    "$(stat -c %a "$KEPT" 2>&1)|$(stat -c %a "$KEPT/status.json" 2>&1)"
+check "  as it was printed" "$(jq -cS 'del(.cached_at)' "$WORK/out")" \
+    "$(jq -cS 'del(.cached_at)' "$KEPT/status.json" 2>&1)"
+CACHED=$(jq -r .cached_at "$KEPT/status.json" 2>/dev/null)
+check "  with when it was read, RFC 3339 to the second" "1" \
+    "$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2}$' <<<"$CACHED")"
+check "  and nothing of the token" "" "$(grep -rlF "${TOKEN#stand-in-token-}" "$KEPT")"
+SHOWN=$(jq -cS '[.count, .overdue, .tasks]' "$KEPT/status.json")
+for c in "500|http 500" "503|http 503"; do
+    scenario "$(answer 'GET /api/v1/tasks/filter' "${c%%|*}" '{}')"
+    ST=$(run status)
+    check "a ${c%%|*} prints the last answer, stale, with why and when" "0|true|true|${c#*|}|$CACHED|$SHOWN" \
+        "$ST|$(out .configured)|$(out .stale)|$(out .error)|$(out .cached_at)|$(jq -cS '[.count, .overdue, .tasks]' "$WORK/out")"
+done
+scenario '{"GET /api/v1/tasks/filter": [{"status": 429, "headers": {"Retry-After": "0"}, "body": {}}]}'
+ST=$(run status)
+check "so does a 429 asked twice" "0|true|http 429|$SHOWN" \
+    "$ST|$(out .stale)|$(out .error)|$(jq -cS '[.count, .overdue, .tasks]' "$WORK/out")"
+scenario '{"GET /api/v1/tasks/filter": [{"status": 200, "raw": "<html>a captive portal</html>"}]}'
+ST=$(run status)
+check "and a page that is not Todoist's" "0|true|unreachable|3" "$ST|$(out .stale)|$(out .error)|$(out .count)"
+scenario '{"GET /api/v1/tasks/filter": [{"close": true}]}'
+ST=$(run status)
+check "and a connection closed with no answer" "0|true|unreachable|3" "$ST|$(out .stale)|$(out .error)|$(out .count)"
+API_SAVED=$API
+API="http://127.0.0.1:1/api/v1"
+ST=$(run status)
+API=$API_SAVED
+check "and nothing listening at all" "0|true|unreachable|3" "$ST|$(out .stale)|$(out .error)|$(out .count)"
+check "  none of which writes the file again" "$CACHED" "$(jq -r .cached_at "$KEPT/status.json")"
+for c in "401|unauthorised" "403|unauthorised" "404|http 404" "400|http 400"; do
+    scenario "$(answer 'GET /api/v1/tasks/filter' "${c%%|*}" '{}')"
+    ST=$(run status)
+    check "a ${c%%|*} is said as it is, with nothing served over it" "0|false|${c#*|}|0|0" \
+        "$ST|$(out .stale)|$(out .error)|$(out .count)|$(out '.tasks | length')"
+done
+check "  and the last answer stays kept" "$SHOWN" "$(jq -cS '[.count, .overdue, .tasks]' "$KEPT/status.json")"
+printf '' > "$TOKEN_FILE"
+scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
+ST=$(run status)
+printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
+check "with no token, nothing is served, and nothing asked" "0|false|false|0|0" \
+    "$ST|$(out .configured)|$(out .stale)|$(out .count)|$(asked)"
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": [$(task n1 'a new one' 1 "$TODAY")]}")"
+run status >/dev/null
+check "a good answer replaces the last" "1|n1" "$(jq -r '.count' "$KEPT/status.json")|$(jq -r '.tasks[0].id' "$KEPT/status.json")"
+printf 'not json' > "$KEPT/status.json"
+scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
+ST=$(run status)
+check "a kept file that does not read serves nothing" "0|false|http 500|0" \
+    "$ST|$(out .stale)|$(out .error)|$(out .count)"
+
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $WEEK}")"
+run upcoming 3 >/dev/null
+UP=$(jq -c '.tasks' "$WORK/out")
+scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
+ST=$(run upcoming 3)
+check "each view is kept on its own: upcoming 3's answer for upcoming 3" "0|true|$UP" \
+    "$ST|$(out .stale)|$(jq -c '.tasks' "$WORK/out")"
+ST=$(run upcoming 5)
+check "  and none for upcoming 5, which was never answered" "0|false|0" "$ST|$(out .stale)|$(out '.tasks | length')"
+scenario "$(answer 'GET /api/v1/tasks' 200 "{\"results\": $THREE}")"
+run project 6Jf8VQXxpwv56VQ7 >/dev/null
+scenario "$(answer 'GET /api/v1/tasks' 502 '{}')"
+ST=$(run project 6Jf8VQXxpwv56VQ7)
+check "  a project's for that project" "0|true|http 502|3|600" \
+    "$ST|$(out .stale)|$(out .error)|$(out .count)|$(stat -c %a "$KEPT/project-6Jf8VQXxpwv56VQ7.json" 2>&1)"
+for id in "../status" "a/b" "x?y=1"; do
+    ST=$(run project "$id")
+    check "  and an id that is not one is refused, with nothing sent: $id" "0|not a project id|0" \
+        "$ST|$(out .error)|$(asked)"
+done
+check "  so that no file is made outside the directory" "" "$(find "$WORK/cache" -name 'status.json' -newer "$KEPT/project-6Jf8VQXxpwv56VQ7.json" -not -path "$KEPT/*")"
+scenario "$(answer 'GET /api/v1/projects' 200 '{"results": [{"id": "p0", "name": "Inbox", "color": "charcoal", "inbox_project": true}]}')"
+run projects >/dev/null
+scenario "$(answer 'GET /api/v1/projects' 503 '{}')"
+ST=$(run projects)
+check "  and the projects', so a default can still be chosen offline" "0|true|true|http 503|p0|$(jq -r .cached_at "$KEPT/projects.json")" \
+    "$ST|$(out .configured)|$(out .stale)|$(out .error)|$(out '.projects[0].id')|$(out .cached_at)"
+check "  projects in their own shape" "configured,projects,error,stale,cached_at" "$(out 'keys_unsorted | join(",")')"
+
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
+chmod 755 "$KEPT"
+run status >/dev/null
+check "a directory open to other accounts is closed to them" "700" "$(stat -c %a "$KEPT")"
+forget
+mkdir -p "$WORK/elsewhere-dir"
+ln -s "$WORK/elsewhere-dir" "$KEPT"
+ST=$(run status)
+check "a link at the directory's name is not followed: the answer printed, nothing written" "0|3|0" \
+    "$ST|$(out .count)|$(find "$WORK/elsewhere-dir" -type f | wc -l)"
+check "  saying so on stderr" "1" "$(grep -c 'not a directory of this account' "$WORK/err")"
+rm -f "$KEPT"
+EXTRA=(XDG_CACHE_HOME=relative/cache)
+run status >/dev/null
+EXTRA=()
+check "a relative XDG_CACHE_HOME is none: ~/.cache is used, and nothing made beside the program" "600|none" \
+    "$(stat -c %a "$WORK/home/.cache/jayos-todoist/status.json" 2>&1)|$(if [[ -e "$WORK/relative" ]]; then echo made; else echo none; fi)"
+forget
 
 echo
 echo "JAYOS_TODOIST_API: this machine, or nothing"
