@@ -25,7 +25,7 @@
 pkgname=jayos-todoist
 pkgver=1.0.0
 pkgrel=1
-pkgdesc="Todoist for the JayOS shell: the tasks due, quick add, and closing a task, from the command the shell runs"
+pkgdesc="Todoist for the JayOS shell: the tasks due and to come, quick add, closing and moving a task, and reminders, from the command the shell runs"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Jadocee/jayos-todoist"
 license=('MIT')

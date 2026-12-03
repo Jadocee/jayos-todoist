@@ -2,9 +2,12 @@
 
 Todoist for the JayOS shell. `jayos-todoist` is the command the shell runs
 for everything it shows of a Todoist account: the count beside the top bar's
-icon, the tasks in its popup, the launcher's search and quick add, and the
-Todoist page's check of the token. It answers in JSON on stdout, and reads
-the API token from a file of its own or the shell's settings, sending it in a
+icon; the tasks in its popup, today's, the days ahead or one project's, and
+closing, reopening and moving them; the launcher's search and quick add, into
+a default project where one is chosen; the reminders of tasks about to fall
+due; and the Todoist page's check of the token. It answers in JSON on stdout,
+keeps the last good answer for when Todoist cannot be reached, and reads the
+API token from a file of its own or the shell's settings, sending it in a
 header and never printing it.
 
 `docs/TODOIST.md` is the account: each verb, what it asks Todoist, what it

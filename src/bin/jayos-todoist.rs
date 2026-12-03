@@ -34,19 +34,18 @@
 //!   and never in a URL, so nothing that formats a request or an error can
 //!   carry it out of this process.
 //!
-//! Tasks shown are those due today or overdue, which is what a badge on a top
-//! bar is for -- a count of everything in the account would be a number that
-//! never changes and tells you nothing.
+//! Tasks shown by `status` are those due today or overdue, which is what a
+//! badge on a top bar is for -- a count of everything in the account would be
+//! a number that never changes and tells you nothing.
 //!
 //! WHAT THE CALLERS READ
 //!
-//! TopBar.qml reads `configured`, `count` and `overdue` from `status`.
-//! TodoistPopup.qml reads those plus `error` and `tasks`, and each task's `id`,
-//! `content`, `priority`, `due` and `url`. appLauncher.qml parses `search`'s
-//! array and reads `content`, `due` and `url` from each element. None of them
-//! reads stdout from `complete` or `add`, which is why those two can follow the
-//! house convention of an `{"ok": ...}` envelope where the Python printed
-//! nothing at all.
+//! JayOS's top bar, Todoist popup and page, launcher and reminders run this
+//! command, and read what contract/ lists and nothing else: the verbs, the
+//! keys of each document and of each task and project in it, and the
+//! envelope `complete`, `add`, `reopen` and `postpone` print, which the popup
+//! reads to say a change that did not happen. contract/README.md says which
+//! file holds which, and tools/contract.sh makes them from this code.
 //!
 //! The last good answer of each view is kept, 0600, under
 //! `$XDG_CACHE_HOME/jayos-todoist`, and printed marked `stale` when Todoist

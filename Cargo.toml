@@ -1,6 +1,6 @@
 [package]
 name = "jayos-todoist"
-description = "Todoist for the JayOS shell: the tasks due, quick add, and closing a task, from the command the shell runs"
+description = "Todoist for the JayOS shell: the tasks due and to come, quick add, closing and moving a task, and reminders, from the command the shell runs"
 # VERSION, written out; tests/shell/test-packaging.sh holds this, VERSION and
 # packaging/arch/PKGBUILD's pkgver to each other.
 version = "1.0.0"
