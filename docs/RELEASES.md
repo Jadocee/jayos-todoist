@@ -73,11 +73,10 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/release.sh --apply`, then JayOS's
 `tools/package-release.sh jayos-todoist <version> --apply`.
 
-The first is 1.0.0: the command as it left JayOS, with what was added to it
-here before any release. Until it is made and pinned, JayOS's recipe pins
-none, JayOS cannot build this package, and its Todoist page says so where it
-would offer the install, and the top bar's icon and the popup say the command
-is missing rather than showing an error.
+The first was 1.0.0, made on 2026-12-04: the command as it left JayOS, with
+what was added to it here before any release. JayOS's recipe pins it. A
+recipe that pins none is refused before makepkg clones anything, and JayOS's
+Todoist page then says so where it would offer the install.
 
 ## What has run, and what has only been read
 
@@ -88,6 +87,8 @@ stand-in cargo, and the checkout recipe's functions against a stand-in
 `tests/shell/test-release.sh` makes scratch repositories with git, and is
 listed in `docs/TODOIST.md` with what was run where.
 
-Read, not run: makepkg over either recipe; pacman installing what it makes;
-the workflow on GitHub's runners; `gh release create` against GitHub; and a
-release of this repository, of which none exists yet.
+Run on GitHub's runners: the release workflow, once, for v1.0.0, which
+verified the tag, passed the check and published the release with `gh
+release create` -- as the one job it was then. Read, not run: makepkg over
+either recipe; pacman installing what it makes; and the workflow as the two
+jobs it is now, which no tag has run yet.

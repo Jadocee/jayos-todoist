@@ -13,9 +13,10 @@
 # release, runs after it and builds nothing: git, ssh-keygen and gh, over
 # the tag verified again.
 #
-# Not run here: nothing in this repository has run on GitHub's runners.
-# tools/publish-release.sh, which every step calls, is run by
-# tests/shell/test-release.sh against scratch repositories and keys.
+# Run on GitHub's runners once, for v1.0.0, as the one job it was then; the
+# two jobs it is now have not run. tools/publish-release.sh, which every
+# step calls, is run by tests/shell/test-release.sh against scratch
+# repositories and keys.
 name: release
 
 on:
