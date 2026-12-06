@@ -56,7 +56,7 @@ its help on filters, which the reference links to and does not reproduce.
 **The clock is read once, before any request.** `day`, `time`, today and
 the overdue count all come from the local offset, which time 0.3.55 refuses
 to read while the process has a second thread (`src/sys/refresh_tz/unix.rs`,
-since that thread could be changing `TZ`). ureq 3.5.2 looks a host name up
+since that thread could be changing `TZ`). ureq 3.6.0 looks a host name up
 on a thread of its own whenever a request has a deadline
 (`src/unversioned/resolver.rs`, `resolve_async`), every request here has
 one, and a lookup that outlived its deadline leaves the thread running. So
@@ -226,9 +226,14 @@ One host, `https://api.todoist.com/api/v1`, and a deadline of fifteen seconds
 over the whole request, not each read, so a server that dribbles a byte a
 second cannot hold the popup open. Todoist's reference gives fifteen seconds
 as its own processing timeout for a standard request. A body is read up to
-8 MiB. TLS is rustls, with the certificate roots compiled in. **Run**: the
-unit test that the code names one Todoist host. **Read**: the deadline and
-the TLS, from ureq's documentation.
+8 MiB. TLS is rustls over aws-lc-rs, which ureq's `rustls` feature makes its
+crypto provider from ureq 3.6.0, with the web's certificate roots compiled
+in; aws-lc-rs offers the hybrid post-quantum key exchange, X25519MLKEM768,
+first, so a recording of what was said to Todoist is not opened by a key
+exchange broken later. **Run**: the unit test that the code names one
+Todoist host, and `cargo tree`, which names aws-lc-rs and no ring. **Read**:
+the deadline and the TLS, from ureq's documentation and source, and the key
+exchange's order, from rustls's.
 
 **A 429 is waited on once.** Todoist answers 429 when an account has made
 too many requests, with `Retry-After` in seconds. The request is sent once

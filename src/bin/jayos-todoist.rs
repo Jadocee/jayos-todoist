@@ -686,7 +686,7 @@ fn priority_of(value: Option<&Value>) -> i64 {
 /// refuses to answer while the process has more than one thread -- time
 /// 0.3.55's src/sys/refresh_tz/unix.rs asks num_threads first, since another
 /// thread could be changing TZ under the read -- and this process has a second
-/// one after a request has looked up a host name. ureq 3.5.2 resolves a name
+/// one after a request has looked up a host name. ureq 3.6.0 resolves a name
 /// on a thread of its own whenever the request has a deadline
 /// (src/unversioned/resolver.rs, `resolve_async`), every request here has one,
 /// and a lookup that outlives its deadline leaves that thread running for

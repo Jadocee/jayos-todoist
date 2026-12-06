@@ -31,9 +31,10 @@ url="https://github.com/Jadocee/jayos-todoist"
 license=('MIT')
 # glibc and gcc-libs for the binary, whose NEEDED list is libc, libm,
 # libgcc_s and the loader (steps.sh's check proves it on every build). TLS is
-# rustls with the certificate roots compiled in, so neither openssl nor
-# ca-certificates is asked for. tests/shell/test-packaging.sh holds this
-# list, and JayOS's copy of it, to each other.
+# rustls over AWS-LC, both compiled in, with the certificate roots compiled
+# in too, so neither openssl nor ca-certificates is asked for.
+# tests/shell/test-packaging.sh holds this list, and JayOS's copy of it, to
+# each other.
 depends=('glibc' 'gcc-libs')
 # cargo is provided by the rustup package as well as by rust, so either
 # toolchain satisfies makepkg; git for JayOS's recipe's source line, kept
@@ -45,7 +46,8 @@ makedepends=('cargo' 'git' 'mold')
 # library alone; binutils' readelf comes with base-devel.
 checkdepends=('jq' 'python')
 # !lto: makepkg's lto option adds -flto=auto to C flags that reach only
-# ring's C, which the release profile's own LTO does not cover anyway.
+# AWS-LC's C, which aws-lc-sys compiles through the cc crate, and which the
+# release profile's own LTO does not cover anyway.
 # !debug: the profile strips, so a -debug split package would be empty.
 options=('!lto' '!debug')
 source=()
