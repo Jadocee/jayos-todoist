@@ -256,8 +256,8 @@ u64's largest is after a first answer that took a second, is a wait that
 does not fit, where the sum overflowed and the run ended on the panic.
 **Run**: `tests/shell/test-api.sh`, over a wait of one second, a second 429,
 a wait of thirty, a wait of u64's largest after a slow first answer, and a
-close; and the unit tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
-from its reference's errors section.
+close; and the unit tests of the budget. **Read**: that Todoist sends
+`Retry-After` in seconds, from its reference's errors section.
 
 **A stand-in, and nowhere else.** `JAYOS_TODOIST_API` points every request at
 a stand-in Todoist, which is how `tests/shell/test-api.sh` runs each verb
@@ -277,5 +277,19 @@ modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
 debug build, and `tests/shell/test-packaging.sh`. The stand-in,
 `tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
 says Todoist answers, so a case passing there says the program does what the
-reference describes. Read and not run: every request against Todoist itself,
-which no test here makes, and makepkg over either recipe.
+reference describes.
+
+With Rust 1.100.1, the `rust-version` 1.100: `tools/check.sh` whole; Clippy
+1.100 over every target with every warning an error, by hand, since
+`tools/check.sh` runs no Clippy here, finding nothing; `cargo audit` finding
+no advisory in Cargo.lock; `packaging/steps.sh`'s build and check over the
+release build, whose NEEDED list is libc and libgcc_s, within what
+depends= installs; and a mutation of each of six things the latest checks
+exist to catch, every one caught: the Retry-After sum added plainly, a fixed
+time moved with `to_offset`, `check`'s note on the token file's mode not
+asked for and asked of other accounts' bits alone, and the release
+workflow's `check` given a token that can write, and the workflow put back
+as one job.
+
+Read and not run: every request against Todoist itself, which no test here
+makes, and makepkg over either recipe.
