@@ -115,8 +115,12 @@ check "the job that builds can only read, and only the one that builds nothing c
     "$(sed -n 's/^  contents: \([a-z]*\)$/\1/p' <<<"$WF_CODE")|$(sed -n 's/^      contents: \([a-z]*\)$/\1/p' <<<"$CHECK_JOB")|$(grep -cE 'cargo|check\.sh|apt-get|curl' <<<"$PUBLISH_JOB" | sed 's/^0$//')|$(sed -n 's/^      contents: \([a-z]*\)$/\1/p' <<<"$PUBLISH_JOB")|$(grep -cE 'contents: write' <<<"$WF_CODE")"
 check "and only publish is handed the token" "1|0" \
     "$(grep -cF 'GH_TOKEN: ${{ github.token }}' <<<"$PUBLISH_JOB")|$(grep -cE 'github\.token|GH_TOKEN|GITHUB_TOKEN' <<<"$CHECK_JOB")"
-check "check installs mold, the linker the recipe builds with, before the check" "mold|tools/check.sh" \
-    "$(grep -oE 'apt-get install -y --no-install-recommends mold$|tools/check\.sh$' <<<"$CHECK_JOB" | sed 's/.* //' | paste -sd'|' -)"
+check "check installs mold, the linker the recipe builds with, and ShellCheck, before the check" \
+    "mold|shellcheck|tools/check.sh" \
+    "$(grep -oE 'apt-get install -y --no-install-recommends mold$|>> "\$GITHUB_PATH"$|tools/check\.sh$' <<<"$CHECK_JOB" \
+        | sed 's/.* mold$/mold/; s/.*GITHUB_PATH"$/shellcheck/' | paste -sd'|' -)"
+check "ShellCheck 0.12.0, from the project's release, held to its tarball's sha256" "1|1|1|1" \
+    "$(grep -cE '^[[:space:]]+SHELLCHECK_URL: https://github\.com/koalaman/shellcheck/releases/download/v0\.12\.0/shellcheck-v0\.12\.0\.linux\.x86_64\.tar\.xz$' <<<"$WF_CODE")|$(grep -cE '^[[:space:]]+SHELLCHECK_SHA256: [0-9a-f]{64}$' <<<"$WF_CODE")|$(grep -cF 'echo "$SHELLCHECK_SHA256  $RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -' <<<"$WF_CODE")|$(grep -cF 'echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"' <<<"$WF_CODE")"
 check "every action pinned by commit, and each checkout fetching every branch" "2|2|2" \
     "$(grep -cE 'uses: ' <<<"$WF_CODE")|$(grep -cE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40} ' "$WF")|$(grep -cE '^[[:space:]]+fetch-depth: 0$' <<<"$WF_CODE")"
 check "and no secret but the job's own token" "" \
