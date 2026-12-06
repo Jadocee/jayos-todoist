@@ -214,14 +214,19 @@ empty. The file can be `chmod 600`; the settings cannot be relied on to stay
 private. `contract/runtime.txt` lists what is read.
 
 It is **never printed**: `check` reports where it came from and how many
-characters it has, not what it is, and no error path carries it. It travels
-in the `Authorization` header and never in a URL, so nothing that formats a
-request or an error can carry it out of the process. A `{:?}` of it prints
-`Token(<redacted>)`. **Run**: the unit tests of the report and the
-redaction, `tests/shell/test-cli.sh`'s run of every verb with no token, and
-`tests/shell/test-api.sh`, which reads the header each request carried, and
+characters it has, not what it is, and no error path carries it. Where it
+came from a file other accounts can read -- one made with `echo` or an
+editor takes the umask's mode, 0644 on most machines -- `check` says so on
+the lines after that, with the `chmod 600` that closes it. It travels in the
+`Authorization` header and never in a URL, so nothing that formats a request
+or an error can carry it out of the process. A `{:?}` of it prints
+`Token(<redacted>)`. **Run**: the unit tests of the report, of the file's
+mode at 0644, 0640, 0600 and 0400, and of the redaction,
+`tests/shell/test-cli.sh`'s run of every verb with no token, and
+`tests/shell/test-api.sh`, which reads the header each request carried,
 looks for the token in every request's path and query and in everything the
-program printed, after an answer and after each kind of failure.
+program printed, after an answer and after each kind of failure, and runs
+`check` over a token file at 0644 and at 0600.
 
 ## Requests
 

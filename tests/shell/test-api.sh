@@ -79,6 +79,8 @@ TOKEN_FILE="$WORK/config/quickshell/todoist-token"
 # Long and unlike anything else in a case, so that finding it anywhere it
 # should not be is a grep, not a judgment.
 TOKEN="stand-in-token-7c1f9e04b2a85d36"
+# Made as the README makes it, so that later writes into it keep its mode.
+install -m600 /dev/null "$TOKEN_FILE"
 printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
 printf '{}\n' > "$SETTINGS"
 printf '{}\n' > "$WORK/scenario.json"
@@ -485,6 +487,13 @@ check "another status exits 1 with its number" "1|  request failed: 503" "$ST|$(
 scenario '{"GET /api/v1/tasks/filter": [{"close": true}]}'
 ST=$(run check)
 check "no answer exits 1 as unreachable" "1|  unreachable: URLError" "$ST|$(sed -n 2p "$WORK/out")"
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
+chmod 644 "$TOKEN_FILE"
+ST=$(run check)
+check "a token file other accounts can read is said, with the chmod that closes it" \
+    "0|  note: other accounts can read the token file; close it with|chmod 600 $TOKEN_FILE| nowhere" \
+    "$ST|$(sed -n 2p "$WORK/out")|$(sed -n 3p "$WORK/out" | sed 's/^ *//')|$(leaked)"
+chmod 600 "$TOKEN_FILE"
 
 echo
 echo "429: one retry, inside the deadline"
