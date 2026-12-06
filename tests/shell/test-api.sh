@@ -191,6 +191,17 @@ check "a fixed one falls on the day ten hours ahead of UTC says, not overdue" "$
     "$(out '.tasks[] | select(.id == "b") | .day')|$(out '.tasks[] | select(.id == "b") | .time')|$(out .overdue)"
 check "and one that repeats says so, with no time" "true||false" \
     "$(out '.tasks[] | select(.id == "c") | .recurring')|$(out '.tasks[] | select(.id == "c") | .time')|$(out '.tasks[] | select(.id == "a") | .recurring')"
+# A time fixed at the last moments of 9999: ten hours ahead it falls in a
+# year the clock library cannot hold, where moving it panicked and the run
+# ended with nothing printed. Read as written instead, beside the others.
+LAST=$(jq -nc --argjson t "$TIMED" '$t + [{id: "z", content: "the end", priority: 1,
+    due: {date: "9999-12-31T23:30:00Z", is_recurring: false, timezone: "Australia/Sydney"}}]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $LAST}")"
+EXTRA=(TZ=XXX-10)
+ST=$(run status)
+EXTRA=()
+check "a time fixed past the last day the clock holds is read as written, and the rest still list" \
+    "0|9999-12-31|23:30|4" "$ST|$(out '.tasks[] | select(.id == "z") | .day')|$(out '.tasks[] | select(.id == "z") | .time')|$(out .count)"
 # Through a host name, which ureq looks up on a thread of its own: the clock
 # is read before the request, so the thread cannot be alive when it is. A
 # pass here does not prove the order -- the thread is usually gone by the

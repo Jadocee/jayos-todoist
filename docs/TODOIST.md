@@ -37,10 +37,13 @@ two ways: floating, `2026-12-04T09:30:00`, which is that time wherever the
 person is and is read as written; and fixed, `2026-12-03T22:30:00Z`, an
 instant in UTC, which is moved to the local offset, so that a task fixed to
 another zone lands on the day the clock here says, and is overdue by that
-day rather than by the date in UTC. `recurring` is `due.is_recurring`.
-**Run**: the unit tests of each shape on clocks ten hours either side of
-UTC, and `tests/shell/test-api.sh` on a clock ten hours ahead. **Read**: the
-three shapes, from the reference's *Due dates*.
+day rather than by the date in UTC. A fixed time the offset would carry
+past the end of 9999, the last day the program's clock library holds, is
+read as written, where moving it panicked and ended the run with nothing
+printed. `recurring` is `due.is_recurring`. **Run**: the unit tests of each
+shape on clocks ten hours either side of UTC, one at the end of 9999 among
+them, and `tests/shell/test-api.sh` on a clock ten hours ahead, that one
+too. **Read**: the three shapes, from the reference's *Due dates*.
 
 **`upcoming` is today and the days after it.** `upcoming 7`, the default, is
 today and the six days after; any number from 1 to 28 is taken, a larger one

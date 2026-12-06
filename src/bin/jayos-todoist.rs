@@ -605,6 +605,12 @@ fn normalise(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
 ///
 /// No date that parses is no day, and a time that does not parse is a day
 /// with no time: either way the task still lists, as one with less to say.
+///
+/// A fixed time the offset would carry past the last day `time` holds, the
+/// end of 9999, is read as written. Moved with `to_offset`, which panics
+/// outside that range -- and the release build aborts on a panic -- one task
+/// Todoist sent with such a date ended every view that listed it, the bar's
+/// count among them, with nothing printed.
 fn day_and_time(due: &str, offset: UtcOffset) -> (String, String) {
     let Some(date) = parse_due_date(due) else {
         return (String::new(), String::new());
@@ -615,8 +621,10 @@ fn day_and_time(due: &str, offset: UtcOffset) -> (String, String) {
     if !due.ends_with('Z') {
         return (date_text(date), hh_mm(clock));
     }
-    let local = PrimitiveDateTime::new(date, clock).assume_utc().to_offset(offset);
-    (date_text(local.date()), hh_mm(local.time()))
+    match PrimitiveDateTime::new(date, clock).assume_utc().checked_to_offset(offset) {
+        Some(local) => (date_text(local.date()), hh_mm(local.time())),
+        None => (date_text(date), hh_mm(clock)),
+    }
 }
 
 /// The `HH:MM:SS` after a due value's `T`, where it has one.
@@ -2244,6 +2252,13 @@ mod tests {
             day_and_time("2026-07-03T22:30:00.000000Z", UtcOffset::UTC),
             ("2026-07-03".into(), "22:30".into())
         );
+    }
+
+    #[test]
+    fn a_fixed_time_past_the_last_day_the_clock_holds_is_read_as_written() {
+        let due = "9999-12-31T23:30:00Z";
+        assert_eq!(day_and_time(due, offset(10)), ("9999-12-31".into(), "23:30".into()));
+        assert_eq!(day_and_time(due, offset(-5)), ("9999-12-31".into(), "18:30".into()));
     }
 
     #[test]
