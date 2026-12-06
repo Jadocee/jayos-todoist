@@ -4,6 +4,15 @@
 # main, VERSION its version -- runs the package's check at the tag, and
 # publishes the release with its notes. docs/RELEASES.md is the account.
 #
+# TWO JOBS, SO THE ONE THAT BUILDS CANNOT WRITE. The check builds the crate
+# and runs the build scripts of every crate it depends on -- aws-lc-sys's
+# among them, which compiles C -- and the tests over what they made; any of
+# that runs with whatever the job's token may do, and a step can read the
+# token out of the runner whether or not it is handed one. So `check` holds
+# a token that can read and nothing more, and `publish`, which may write the
+# release, runs after it and builds nothing: git, ssh-keygen and gh, over
+# the tag verified again.
+#
 # Not run here: nothing in this repository has run on GitHub's runners.
 # tools/publish-release.sh, which every step calls, is run by
 # tests/shell/test-release.sh against scratch repositories and keys.
@@ -25,11 +34,11 @@ defaults:
     shell: bash
 
 jobs:
-  release:
+  check:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       # Every branch, so origin/main is there to check the tag against; the
       # same pinned checkout JayOS's workflows use, at actions/checkout's
@@ -55,6 +64,26 @@ jobs:
 
       - name: The package's check, at the tag
         run: tools/check.sh
+
+  publish:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Check out the tag, with every branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Again, in the job that can write: what it publishes is the tag it
+      # verified itself, not one a job that could only read vouched for.
+      - name: The tag is signed by a listed key, on main, and VERSION's
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/publish-release.sh verify "$TAG"
 
       - name: The notes
         env:

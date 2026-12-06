@@ -35,13 +35,18 @@ pushed is no release. After the tag is made it is verified against
 a tag that fails is deleted before anything is pushed.
 
 `.github/workflows/release.yml` runs on the pushed tag. It holds no key and
-makes no tag: `tools/publish-release.sh verify` asks again that the tag is
-annotated, signed by a key `origin/main`'s `.github/allowed_signers` lists --
-`main`'s, never the tag's own tree's, so a tag cannot bring the key that
-signs it -- on `main`, and that `VERSION` at the tag is its version;
-`tools/check.sh` runs at the tag; `notes` writes the release's notes, the
-commits since the release before it, counting only tags that verify as
-releases; and `publish` makes the GitHub release with them.
+makes no tag, and it runs in two jobs. `check`, whose token can read and
+nothing more, has `tools/publish-release.sh verify` ask again that the tag
+is annotated, signed by a key `origin/main`'s `.github/allowed_signers`
+lists -- `main`'s, never the tag's own tree's, so a tag cannot bring the key
+that signs it -- on `main`, and that `VERSION` at the tag is its version,
+and runs `tools/check.sh` at the tag. `publish` runs once `check` has
+passed, and is the one job whose token may write: it verifies the tag
+again, `notes` writes the release's notes, the commits since the release
+before it, counting only tags that verify as releases, and `publish` makes
+the GitHub release with them. It builds nothing, so no build script of a
+crate, nor any test, runs where a token could write a release: a step can
+read its job's token out of the runner whether or not it is handed it.
 
 Ubuntu's runner has no mold, the linker the recipe builds with, so the
 workflow installs it from Ubuntu's archive before the check. Without it the
