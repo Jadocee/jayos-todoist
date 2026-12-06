@@ -242,9 +242,13 @@ the fifteen seconds from the first request's start; a second 429, or a wait
 that does not fit, is the 429 returned, which `status` reports as `http 429`.
 A 429 is a request refused before it ran, so a close or an add sent again is
 not one made twice. `Retry-After` in another form than whole seconds, or
-missing, is read as one second. **Run**: `tests/shell/test-api.sh`, over a
-wait of one second, a second 429, a wait of thirty, and a close; and the unit
-tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
+missing, is read as one second, and any number of seconds is taken, so the
+wait is added to the time already spent checked: one too large to add, as
+u64's largest is after a first answer that took a second, is a wait that
+does not fit, where the sum overflowed and the run ended on the panic.
+**Run**: `tests/shell/test-api.sh`, over a wait of one second, a second 429,
+a wait of thirty, a wait of u64's largest after a slow first answer, and a
+close; and the unit tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
 from its reference's errors section.
 
 **A stand-in, and nowhere else.** `JAYOS_TODOIST_API` points every request at

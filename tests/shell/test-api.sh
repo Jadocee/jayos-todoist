@@ -498,6 +498,12 @@ check "a wait past the deadline is not waited: one request, and http 429" "0|1|h
 if (( took < 5000 )); then pass "  and the answer comes at once (${took} ms)"; else
     bad "  and the answer comes at once (${took} ms)"; fi
 check "  saying why on stderr" "1" "$(grep -c 'past the request.s deadline' "$WORK/err")"
+# A second's delay first, since a wait of u64's largest overflowed only once
+# added to a first request that took a second or more.
+scenario '{"GET /api/v1/tasks/filter": [{"status": 429, "delay": 1.1, "headers": {"Retry-After": "18446744073709551615"}, "body": {}}]}'
+ST=$(run status)
+check "a wait of u64's largest, after a slow first answer, is one past the deadline, not a sum that ends the run" \
+    "0|1|http 429" "$ST|$(asked)|$(out .error)"
 scenario '{"POST /api/v1/tasks/t1/close": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 204}]}'
 ST=$(run complete t1)
 check "a close refused with 429 is sent again, once" "0|true|2" "$ST|$(out .ok)|$(asked)"

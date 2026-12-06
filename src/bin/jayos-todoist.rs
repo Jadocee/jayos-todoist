@@ -406,8 +406,17 @@ fn retry_after(header: Option<&str>) -> Duration {
 
 /// The deadline left for a retry after `wait`, where a second attempt still
 /// has a second of it, from a first request that took `elapsed`.
+///
+/// `wait` is whatever whole seconds the server's Retry-After said, and
+/// added plainly to `elapsed`, one near u64's limit overflowed the sum,
+/// which panics -- and the release build aborts on a panic -- so a header
+/// ended the run, and the bar's poll with it, with nothing printed. Added
+/// checked, a wait that cannot be added is one that does not fit.
 fn retry_budget(wait: Duration, elapsed: Duration) -> Option<Duration> {
-    TIMEOUT.checked_sub(elapsed + wait).filter(|left| *left >= Duration::from_secs(1))
+    elapsed
+        .checked_add(wait)
+        .and_then(|spent| TIMEOUT.checked_sub(spent))
+        .filter(|left| *left >= Duration::from_secs(1))
 }
 
 /// Split the failures `call()` reports into the two the Python told apart.
@@ -1915,6 +1924,10 @@ mod tests {
         assert_eq!(retry_budget(s(13), Duration::from_millis(1500)), None);
         assert_eq!(retry_budget(s(30), s(0)), None);
         assert_eq!(retry_budget(s(15), s(0)), None);
+        // A Retry-After of u64's largest is a wait like any too long for the
+        // deadline, never a sum that overflows.
+        assert_eq!(retry_budget(retry_after(Some("18446744073709551615")), s(1)), None);
+        assert_eq!(retry_budget(Duration::MAX, Duration::ZERO), None);
     }
 
     fn date(year: i32, month: u8, day: u8) -> Date {
