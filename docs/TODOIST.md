@@ -274,14 +274,16 @@ host and no port, each sending nothing; and the unit tests of what is taken.
 
 Run here: `cargo test` (the program's unit tests and the copied `support`
 modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
-debug build, and `tests/shell/test-packaging.sh`. The stand-in,
+debug build, `tests/shell/test-packaging.sh`, and `tests/shell/test-check.sh`,
+which runs `tools/check.sh`'s list of shell scripts, its ShellCheck step and
+its crate step's Clippy against stand-ins. The stand-in,
 `tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
 says Todoist answers, so a case passing there says the program does what the
 reference describes.
 
 With Rust 1.100.1, the `rust-version` 1.100: `tools/check.sh` whole; Clippy
 1.100 over every target with every warning an error, by hand, since
-`tools/check.sh` runs no Clippy here, finding nothing; `cargo audit` finding
+`tools/check.sh` ran no Clippy then, finding nothing; `cargo audit` finding
 no advisory in Cargo.lock; `packaging/steps.sh`'s build and check over the
 release build, whose NEEDED list is libc and libgcc_s, within what
 depends= installs; and a mutation of each of six things the latest checks
@@ -291,5 +293,24 @@ asked for and asked of other accounts' bits alone, and the release
 workflow's `check` given a token that can write, and the workflow put back
 as one job.
 
+On 2026-12-06, with Clippy and ShellCheck added to `tools/check.sh`: the
+check whole, exit 2, everything passing but its ShellCheck step, not
+exercised since this container has no ShellCheck, and for the same reason
+one case of `tests/shell/test-check.sh`; Clippy 1.100 in the crate step, over
+every target with every warning an error, finding nothing;
+`tests/shell/test-check.sh`, 24 cases passing; `tests/shell/test-release.sh`,
+62, the workflow's ShellCheck step among them; and seventeen mutations of
+`tools/check.sh`, each restored byte for byte and each failing
+`tests/shell/test-check.sh`: Clippy without `-D warnings`; without
+`--all-targets`; its findings passed; its absence said as an ok; it run
+outside the build's RUSTFLAGS; no ShellCheck taken for a pass; its findings
+passed; its refusals failed rather than not run; its severity at style; its
+dataflow analysis put back; `-x` dropped; `-P SCRIPTDIR` dropped; a tree with
+no scripts let through; the list cut to tracked files; its shebang test
+narrowed; links read; and the step's call removed.
+
 Read and not run: every request against Todoist itself, which no test here
-makes, and makepkg over either recipe.
+makes; makepkg over either recipe; and ShellCheck over the scripts here,
+which has not run at all -- its first run, in the release workflow or on a
+machine that has it, may find something at warning to mend before a release
+passes.

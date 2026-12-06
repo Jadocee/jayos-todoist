@@ -52,6 +52,16 @@ Ubuntu's runner has no mold, the linker the recipe builds with, so the
 workflow installs it from Ubuntu's archive before the check. Without it the
 check links with Rust's own linker and lists that link as not exercised.
 
+The check holds every shell script to ShellCheck with
+`--extended-analysis=false`, an option ShellCheck took from 0.10.0, and
+Ubuntu 24.04's archive carries 0.9.0, which refuses it. So the workflow
+installs ShellCheck 0.12.0 from the project's own release before the check,
+refused unless the tarball has the sha256 that jayos-localsend's and
+jayos-bitwarden's workflows pin for it. The machine that makes a release
+needs ShellCheck 0.10 or later as well, since 2026-12-06: without it the
+check ends with its ShellCheck step not exercised, exit 2, and
+`tools/release.sh` refuses the commit.
+
 Then, in JayOS, `tools/package-release.sh jayos-todoist <version> --apply`
 pins the release: it fetches the tag, verifies it against JayOS's own
 `.github/allowed_signers`, writes its version and commit into the recipe, and
@@ -84,11 +94,13 @@ Run, in a container that is not Arch: `tests/shell/test-packaging.sh`, with
 `steps.sh package` into a scratch directory, `steps.sh check` against a
 stand-in cargo, and the checkout recipe's functions against a stand-in
 `steps.sh`; and `tests/shell/test-cli.sh` over the debug build.
-`tests/shell/test-release.sh` makes scratch repositories with git, and is
-listed in `docs/TODOIST.md` with what was run where.
+`tests/shell/test-release.sh` makes scratch repositories with git, and
+holds the workflow's ShellCheck step, by its text, to come before the check
+and to pin its tarball; it is listed in `docs/TODOIST.md` with what was run
+where.
 
 Run on GitHub's runners: the release workflow, once, for v1.0.0, which
 verified the tag, passed the check and published the release with `gh
 release create` -- as the one job it was then. Read, not run: makepkg over
 either recipe; pacman installing what it makes; and the workflow as the two
-jobs it is now, which no tag has run yet.
+jobs it is now, its ShellCheck step among them, which no tag has run yet.
