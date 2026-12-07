@@ -174,7 +174,6 @@ check "and the token nowhere else" " nowhere" "$(leaked)"
 # A day, a floating time and a fixed one, and one that repeats, read on a
 # clock ten hours ahead of UTC, where "today" is that clock's date.
 AHEAD_TODAY=$(TZ=XXX-10 date +%F)
-AHEAD_TOMORROW=$(TZ=XXX-10 date -d tomorrow +%F)
 AHEAD_YESTERDAY=$(TZ=XXX-10 date -d yesterday +%F)
 TIMED=$(jq -nc --arg t "$AHEAD_TODAY" --arg y "$AHEAD_YESTERDAY" '[
     {id: "a", content: "floating", priority: 1, project_id: "p1",

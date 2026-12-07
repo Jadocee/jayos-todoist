@@ -90,6 +90,9 @@ git config --global init.defaultBranch main
 FAILED=()
 SKIPPED=()
 PARTIAL=()
+# Read by run(), which the cases take out of tools/check.sh and eval, out of
+# ShellCheck's sight.
+# shellcheck disable=SC2034
 LOG="$WORK/step.log"
 
 # ── what the check reads as a shell script ───────────────────────────────────
@@ -210,8 +213,10 @@ else
     printf '#!/usr/bin/env bash\nf() {\n    local d=$(date)\n    printf "%%s\\n" "$d"\n}\nf\n' > "$SEEDED/warning.sh"
     git -C "$SEEDED" add -A && git -C "$SEEDED" commit -qm seeded
     out=$(cd "$SEEDED" && PATH="$(dirname "$REAL"):$NO_SC" shellcheck_all 2>&1); st=$?
+    # The finding's own line, not the "For more information" footer, which
+    # names the code a second time.
     check "a declaration that masks a status (SC2155, a warning): the step fails, naming it" "1|1" \
-        "$st|$(grep -c 'SC2155' <<<"$out")"
+        "$st|$(grep -c 'SC2155 (warning)' <<<"$out")"
     rm -f "${SEEDED:?}/warning.sh"
     printf '#!/usr/bin/env bash\nx=$1\necho $x\n' > "$SEEDED/info.sh"
     git -C "$SEEDED" add -A && git -C "$SEEDED" commit -qm info
@@ -248,6 +253,8 @@ ln -s "$CB/bin/cargo" "$CB/no-mold/cargo"
 unset RUSTFLAGS
 NO_TOOLS="$WORK/path-without-cargo"
 path_without "$NO_TOOLS" cargo ld.mold shellcheck
+# Read by rust_checks, taken out of tools/check.sh and eval'd as run() is.
+# shellcheck disable=SC2034
 TARGET="$WORK/target"
 crate() { # crate <PATH>: rust_checks' status, then its output
     local out st
@@ -295,11 +302,12 @@ check "tools/check.sh runs the crate step and the ShellCheck step, each through 
     "$(grep -cxF 'run "the crate" rust_checks' <<<"$CODE")|$(grep -cxF 'run "ShellCheck" shellcheck_all' <<<"$CODE")"
 
 echo
-SKIPPED=""
-(( SKIP > 0 )) && SKIPPED=", $SKIP not exercised"
+# Not SKIPPED: that is run()'s array, which the cases above read.
+SKIP_NOTE=""
+(( SKIP > 0 )) && SKIP_NOTE=", $SKIP not exercised"
 if (( FAIL )); then
-    printf '  \033[31m%d passed, %d failed%s\033[0m\n' "$PASS" "$FAIL" "$SKIPPED"
+    printf '  \033[31m%d passed, %d failed%s\033[0m\n' "$PASS" "$FAIL" "$SKIP_NOTE"
     exit 1
 fi
-printf '  \033[32m%d passed%s\033[0m\n' "$PASS" "$SKIPPED"
+printf '  \033[32m%d passed%s\033[0m\n' "$PASS" "$SKIP_NOTE"
 exit 0

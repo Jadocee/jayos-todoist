@@ -45,6 +45,9 @@ says() { if grep -qF -- "$2" <<< "$3"; then pass "$1"; else
              bad "$1"; printf '         wanted: %s\n' "$2"; printf '%s\n' "$3" | sed 's/^/         got:    /'; fi; }
 # The recipe's array <name>=(...), one element a line, quotes dropped: makepkg
 # reads it as bash, and so does this, in a shell of its own.
+# The recipe is makepkg's, named by a variable, and nothing in it is this
+# suite's to check, so ShellCheck is not asked to follow it.
+# shellcheck source=/dev/null
 recipe_array() { (source "$RECIPE" >/dev/null 2>&1; eval "printf '%s\n' \"\${$1[@]}\""); }
 
 # ── one version, three places ────────────────────────────────────────────────
