@@ -23,7 +23,7 @@
 # that edits itself in a checkout is a recipe whose diff nobody can read.
 
 pkgname=jayos-todoist
-pkgver=1.0.0
+pkgver=1.0.1
 pkgrel=1
 pkgdesc="Todoist for the JayOS shell: the tasks due and to come, quick add, closing and moving a task, and reminders, from the command the shell runs"
 arch=('x86_64' 'aarch64')

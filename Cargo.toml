@@ -3,7 +3,7 @@ name = "jayos-todoist"
 description = "Todoist for the JayOS shell: the tasks due and to come, quick add, closing and moving a task, and reminders, from the command the shell runs"
 # VERSION, written out; tests/shell/test-packaging.sh holds this, VERSION and
 # packaging/arch/PKGBUILD's pkgver to each other.
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 # The newest stable Rust, which the build is held to and the MSRV-aware
 # resolver reads: it picks the newest version of each dependency whose floor
