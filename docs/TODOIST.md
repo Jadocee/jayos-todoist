@@ -37,10 +37,13 @@ two ways: floating, `2026-12-04T09:30:00`, which is that time wherever the
 person is and is read as written; and fixed, `2026-12-03T22:30:00Z`, an
 instant in UTC, which is moved to the local offset, so that a task fixed to
 another zone lands on the day the clock here says, and is overdue by that
-day rather than by the date in UTC. `recurring` is `due.is_recurring`.
-**Run**: the unit tests of each shape on clocks ten hours either side of
-UTC, and `tests/shell/test-api.sh` on a clock ten hours ahead. **Read**: the
-three shapes, from the reference's *Due dates*.
+day rather than by the date in UTC. A fixed time the offset would carry
+past the end of 9999, the last day the program's clock library holds, is
+read as written, where moving it panicked and ended the run with nothing
+printed. `recurring` is `due.is_recurring`. **Run**: the unit tests of each
+shape on clocks ten hours either side of UTC, one at the end of 9999 among
+them, and `tests/shell/test-api.sh` on a clock ten hours ahead, that one
+too. **Read**: the three shapes, from the reference's *Due dates*.
 
 **`upcoming` is today and the days after it.** `upcoming 7`, the default, is
 today and the six days after; any number from 1 to 28 is taken, a larger one
@@ -56,7 +59,7 @@ its help on filters, which the reference links to and does not reproduce.
 **The clock is read once, before any request.** `day`, `time`, today and
 the overdue count all come from the local offset, which time 0.3.55 refuses
 to read while the process has a second thread (`src/sys/refresh_tz/unix.rs`,
-since that thread could be changing `TZ`). ureq 3.5.2 looks a host name up
+since that thread could be changing `TZ`). ureq 3.6.0 looks a host name up
 on a thread of its own whenever a request has a deadline
 (`src/unversioned/resolver.rs`, `resolve_async`), every request here has
 one, and a lookup that outlived its deadline leaves the thread running. So
@@ -211,14 +214,19 @@ empty. The file can be `chmod 600`; the settings cannot be relied on to stay
 private. `contract/runtime.txt` lists what is read.
 
 It is **never printed**: `check` reports where it came from and how many
-characters it has, not what it is, and no error path carries it. It travels
-in the `Authorization` header and never in a URL, so nothing that formats a
-request or an error can carry it out of the process. A `{:?}` of it prints
-`Token(<redacted>)`. **Run**: the unit tests of the report and the
-redaction, `tests/shell/test-cli.sh`'s run of every verb with no token, and
-`tests/shell/test-api.sh`, which reads the header each request carried, and
+characters it has, not what it is, and no error path carries it. Where it
+came from a file other accounts can read -- one made with `echo` or an
+editor takes the umask's mode, 0644 on most machines -- `check` says so on
+the lines after that, with the `chmod 600` that closes it. It travels in the
+`Authorization` header and never in a URL, so nothing that formats a request
+or an error can carry it out of the process. A `{:?}` of it prints
+`Token(<redacted>)`. **Run**: the unit tests of the report, of the file's
+mode at 0644, 0640, 0600 and 0400, and of the redaction,
+`tests/shell/test-cli.sh`'s run of every verb with no token, and
+`tests/shell/test-api.sh`, which reads the header each request carried,
 looks for the token in every request's path and query and in everything the
-program printed, after an answer and after each kind of failure.
+program printed, after an answer and after each kind of failure, and runs
+`check` over a token file at 0644 and at 0600.
 
 ## Requests
 
@@ -226,9 +234,14 @@ One host, `https://api.todoist.com/api/v1`, and a deadline of fifteen seconds
 over the whole request, not each read, so a server that dribbles a byte a
 second cannot hold the popup open. Todoist's reference gives fifteen seconds
 as its own processing timeout for a standard request. A body is read up to
-8 MiB. TLS is rustls, with the certificate roots compiled in. **Run**: the
-unit test that the code names one Todoist host. **Read**: the deadline and
-the TLS, from ureq's documentation.
+8 MiB. TLS is rustls over aws-lc-rs, which ureq's `rustls` feature makes its
+crypto provider from ureq 3.6.0, with the web's certificate roots compiled
+in; aws-lc-rs offers the hybrid post-quantum key exchange, X25519MLKEM768,
+first, so a recording of what was said to Todoist is not opened by a key
+exchange broken later. **Run**: the unit test that the code names one
+Todoist host, and `cargo tree`, which names aws-lc-rs and no ring. **Read**:
+the deadline and the TLS, from ureq's documentation and source, and the key
+exchange's order, from rustls's.
 
 **A 429 is waited on once.** Todoist answers 429 when an account has made
 too many requests, with `Retry-After` in seconds. The request is sent once
@@ -237,10 +250,14 @@ the fifteen seconds from the first request's start; a second 429, or a wait
 that does not fit, is the 429 returned, which `status` reports as `http 429`.
 A 429 is a request refused before it ran, so a close or an add sent again is
 not one made twice. `Retry-After` in another form than whole seconds, or
-missing, is read as one second. **Run**: `tests/shell/test-api.sh`, over a
-wait of one second, a second 429, a wait of thirty, and a close; and the unit
-tests of the budget. **Read**: that Todoist sends `Retry-After` in seconds,
-from its reference's errors section.
+missing, is read as one second, and any number of seconds is taken, so the
+wait is added to the time already spent checked: one too large to add, as
+u64's largest is after a first answer that took a second, is a wait that
+does not fit, where the sum overflowed and the run ended on the panic.
+**Run**: `tests/shell/test-api.sh`, over a wait of one second, a second 429,
+a wait of thirty, a wait of u64's largest after a slow first answer, and a
+close; and the unit tests of the budget. **Read**: that Todoist sends
+`Retry-After` in seconds, from its reference's errors section.
 
 **A stand-in, and nowhere else.** `JAYOS_TODOIST_API` points every request at
 a stand-in Todoist, which is how `tests/shell/test-api.sh` runs each verb
@@ -257,8 +274,43 @@ host and no port, each sending nothing; and the unit tests of what is taken.
 
 Run here: `cargo test` (the program's unit tests and the copied `support`
 modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
-debug build, and `tests/shell/test-packaging.sh`. The stand-in,
+debug build, `tests/shell/test-packaging.sh`, and `tests/shell/test-check.sh`,
+which runs `tools/check.sh`'s list of shell scripts, its ShellCheck step and
+its crate step's Clippy against stand-ins. The stand-in,
 `tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
 says Todoist answers, so a case passing there says the program does what the
-reference describes. Read and not run: every request against Todoist itself,
-which no test here makes, and makepkg over either recipe.
+reference describes.
+
+With Rust 1.100.1, the `rust-version` 1.100: `tools/check.sh` whole; Clippy
+1.100 over every target with every warning an error, by hand, since
+`tools/check.sh` ran no Clippy then, finding nothing; `cargo audit` finding
+no advisory in Cargo.lock; `packaging/steps.sh`'s build and check over the
+release build, whose NEEDED list is libc and libgcc_s, within what
+depends= installs; and a mutation of each of six things the latest checks
+exist to catch, every one caught: the Retry-After sum added plainly, a fixed
+time moved with `to_offset`, `check`'s note on the token file's mode not
+asked for and asked of other accounts' bits alone, and the release
+workflow's `check` given a token that can write, and the workflow put back
+as one job.
+
+On 2026-12-06, with Clippy and ShellCheck added to `tools/check.sh`: the
+check whole, exit 2, everything passing but its ShellCheck step, not
+exercised since this container has no ShellCheck, and for the same reason
+one case of `tests/shell/test-check.sh`; Clippy 1.100 in the crate step, over
+every target with every warning an error, finding nothing;
+`tests/shell/test-check.sh`, 24 cases passing; `tests/shell/test-release.sh`,
+62, the workflow's ShellCheck step among them; and seventeen mutations of
+`tools/check.sh`, each restored byte for byte and each failing
+`tests/shell/test-check.sh`: Clippy without `-D warnings`; without
+`--all-targets`; its findings passed; its absence said as an ok; it run
+outside the build's RUSTFLAGS; no ShellCheck taken for a pass; its findings
+passed; its refusals failed rather than not run; its severity at style; its
+dataflow analysis put back; `-x` dropped; `-P SCRIPTDIR` dropped; a tree with
+no scripts let through; the list cut to tracked files; its shebang test
+narrowed; links read; and the step's call removed.
+
+Read and not run: every request against Todoist itself, which no test here
+makes; makepkg over either recipe; and ShellCheck over the scripts here,
+which has not run at all -- its first run, in the release workflow or on a
+machine that has it, may find something at warning to mend before a release
+passes.

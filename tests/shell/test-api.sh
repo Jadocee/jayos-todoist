@@ -79,6 +79,8 @@ TOKEN_FILE="$WORK/config/quickshell/todoist-token"
 # Long and unlike anything else in a case, so that finding it anywhere it
 # should not be is a grep, not a judgment.
 TOKEN="stand-in-token-7c1f9e04b2a85d36"
+# Made as the README makes it, so that later writes into it keep its mode.
+install -m600 /dev/null "$TOKEN_FILE"
 printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
 printf '{}\n' > "$SETTINGS"
 printf '{}\n' > "$WORK/scenario.json"
@@ -191,6 +193,17 @@ check "a fixed one falls on the day ten hours ahead of UTC says, not overdue" "$
     "$(out '.tasks[] | select(.id == "b") | .day')|$(out '.tasks[] | select(.id == "b") | .time')|$(out .overdue)"
 check "and one that repeats says so, with no time" "true||false" \
     "$(out '.tasks[] | select(.id == "c") | .recurring')|$(out '.tasks[] | select(.id == "c") | .time')|$(out '.tasks[] | select(.id == "a") | .recurring')"
+# A time fixed at the last moments of 9999: ten hours ahead it falls in a
+# year the clock library cannot hold, where moving it panicked and the run
+# ended with nothing printed. Read as written instead, beside the others.
+LAST=$(jq -nc --argjson t "$TIMED" '$t + [{id: "z", content: "the end", priority: 1,
+    due: {date: "9999-12-31T23:30:00Z", is_recurring: false, timezone: "Australia/Sydney"}}]')
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $LAST}")"
+EXTRA=(TZ=XXX-10)
+ST=$(run status)
+EXTRA=()
+check "a time fixed past the last day the clock holds is read as written, and the rest still list" \
+    "0|9999-12-31|23:30|4" "$ST|$(out '.tasks[] | select(.id == "z") | .day')|$(out '.tasks[] | select(.id == "z") | .time')|$(out .count)"
 # Through a host name, which ureq looks up on a thread of its own: the clock
 # is read before the request, so the thread cannot be alive when it is. A
 # pass here does not prove the order -- the thread is usually gone by the
@@ -474,6 +487,13 @@ check "another status exits 1 with its number" "1|  request failed: 503" "$ST|$(
 scenario '{"GET /api/v1/tasks/filter": [{"close": true}]}'
 ST=$(run check)
 check "no answer exits 1 as unreachable" "1|  unreachable: URLError" "$ST|$(sed -n 2p "$WORK/out")"
+scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
+chmod 644 "$TOKEN_FILE"
+ST=$(run check)
+check "a token file other accounts can read is said, with the chmod that closes it" \
+    "0|  note: other accounts can read the token file; close it with|chmod 600 $TOKEN_FILE| nowhere" \
+    "$ST|$(sed -n 2p "$WORK/out")|$(sed -n 3p "$WORK/out" | sed 's/^ *//')|$(leaked)"
+chmod 600 "$TOKEN_FILE"
 
 echo
 echo "429: one retry, inside the deadline"
@@ -498,6 +518,12 @@ check "a wait past the deadline is not waited: one request, and http 429" "0|1|h
 if (( took < 5000 )); then pass "  and the answer comes at once (${took} ms)"; else
     bad "  and the answer comes at once (${took} ms)"; fi
 check "  saying why on stderr" "1" "$(grep -c 'past the request.s deadline' "$WORK/err")"
+# A second's delay first, since a wait of u64's largest overflowed only once
+# added to a first request that took a second or more.
+scenario '{"GET /api/v1/tasks/filter": [{"status": 429, "delay": 1.1, "headers": {"Retry-After": "18446744073709551615"}, "body": {}}]}'
+ST=$(run status)
+check "a wait of u64's largest, after a slow first answer, is one past the deadline, not a sum that ends the run" \
+    "0|1|http 429" "$ST|$(asked)|$(out .error)"
 scenario '{"POST /api/v1/tasks/t1/close": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 204}]}'
 ST=$(run complete t1)
 check "a close refused with 429 is sent again, once" "0|true|2" "$ST|$(out .ok)|$(asked)"

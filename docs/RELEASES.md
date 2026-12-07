@@ -35,17 +35,32 @@ pushed is no release. After the tag is made it is verified against
 a tag that fails is deleted before anything is pushed.
 
 `.github/workflows/release.yml` runs on the pushed tag. It holds no key and
-makes no tag: `tools/publish-release.sh verify` asks again that the tag is
-annotated, signed by a key `origin/main`'s `.github/allowed_signers` lists --
-`main`'s, never the tag's own tree's, so a tag cannot bring the key that
-signs it -- on `main`, and that `VERSION` at the tag is its version;
-`tools/check.sh` runs at the tag; `notes` writes the release's notes, the
-commits since the release before it, counting only tags that verify as
-releases; and `publish` makes the GitHub release with them.
+makes no tag, and it runs in two jobs. `check`, whose token can read and
+nothing more, has `tools/publish-release.sh verify` ask again that the tag
+is annotated, signed by a key `origin/main`'s `.github/allowed_signers`
+lists -- `main`'s, never the tag's own tree's, so a tag cannot bring the key
+that signs it -- on `main`, and that `VERSION` at the tag is its version,
+and runs `tools/check.sh` at the tag. `publish` runs once `check` has
+passed, and is the one job whose token may write: it verifies the tag
+again, `notes` writes the release's notes, the commits since the release
+before it, counting only tags that verify as releases, and `publish` makes
+the GitHub release with them. It builds nothing, so no build script of a
+crate, nor any test, runs where a token could write a release: a step can
+read its job's token out of the runner whether or not it is handed it.
 
 Ubuntu's runner has no mold, the linker the recipe builds with, so the
 workflow installs it from Ubuntu's archive before the check. Without it the
 check links with Rust's own linker and lists that link as not exercised.
+
+The check holds every shell script to ShellCheck with
+`--extended-analysis=false`, an option ShellCheck took from 0.10.0, and
+Ubuntu 24.04's archive carries 0.9.0, which refuses it. So the workflow
+installs ShellCheck 0.12.0 from the project's own release before the check,
+refused unless the tarball has the sha256 that jayos-localsend's and
+jayos-bitwarden's workflows pin for it. The machine that makes a release
+needs ShellCheck 0.10 or later as well, since 2026-12-06: without it the
+check ends with its ShellCheck step not exercised, exit 2, and
+`tools/release.sh` refuses the commit.
 
 Then, in JayOS, `tools/package-release.sh jayos-todoist <version> --apply`
 pins the release: it fetches the tag, verifies it against JayOS's own
@@ -68,11 +83,10 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/release.sh --apply`, then JayOS's
 `tools/package-release.sh jayos-todoist <version> --apply`.
 
-The first is 1.0.0: the command as it left JayOS, with what was added to it
-here before any release. Until it is made and pinned, JayOS's recipe pins
-none, JayOS cannot build this package, and its Todoist page says so where it
-would offer the install, and the top bar's icon and the popup say the command
-is missing rather than showing an error.
+The first was 1.0.0, made on 2026-12-04: the command as it left JayOS, with
+what was added to it here before any release. JayOS's recipe pins it. A
+recipe that pins none is refused before makepkg clones anything, and JayOS's
+Todoist page then says so where it would offer the install.
 
 ## What has run, and what has only been read
 
@@ -80,9 +94,13 @@ Run, in a container that is not Arch: `tests/shell/test-packaging.sh`, with
 `steps.sh package` into a scratch directory, `steps.sh check` against a
 stand-in cargo, and the checkout recipe's functions against a stand-in
 `steps.sh`; and `tests/shell/test-cli.sh` over the debug build.
-`tests/shell/test-release.sh` makes scratch repositories with git, and is
-listed in `docs/TODOIST.md` with what was run where.
+`tests/shell/test-release.sh` makes scratch repositories with git, and
+holds the workflow's ShellCheck step, by its text, to come before the check
+and to pin its tarball; it is listed in `docs/TODOIST.md` with what was run
+where.
 
-Read, not run: makepkg over either recipe; pacman installing what it makes;
-the workflow on GitHub's runners; `gh release create` against GitHub; and a
-release of this repository, of which none exists yet.
+Run on GitHub's runners: the release workflow, once, for v1.0.0, which
+verified the tag, passed the check and published the release with `gh
+release create` -- as the one job it was then. Read, not run: makepkg over
+either recipe; pacman installing what it makes; and the workflow as the two
+jobs it is now, its ShellCheck step among them, which no tag has run yet.

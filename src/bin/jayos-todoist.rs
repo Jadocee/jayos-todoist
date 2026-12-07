@@ -406,8 +406,17 @@ fn retry_after(header: Option<&str>) -> Duration {
 
 /// The deadline left for a retry after `wait`, where a second attempt still
 /// has a second of it, from a first request that took `elapsed`.
+///
+/// `wait` is whatever whole seconds the server's Retry-After said, and
+/// added plainly to `elapsed`, one near u64's limit overflowed the sum,
+/// which panics -- and the release build aborts on a panic -- so a header
+/// ended the run, and the bar's poll with it, with nothing printed. Added
+/// checked, a wait that cannot be added is one that does not fit.
 fn retry_budget(wait: Duration, elapsed: Duration) -> Option<Duration> {
-    TIMEOUT.checked_sub(elapsed + wait).filter(|left| *left >= Duration::from_secs(1))
+    elapsed
+        .checked_add(wait)
+        .and_then(|spent| TIMEOUT.checked_sub(spent))
+        .filter(|left| *left >= Duration::from_secs(1))
 }
 
 /// Split the failures `call()` reports into the two the Python told apart.
@@ -596,6 +605,12 @@ fn normalise(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
 ///
 /// No date that parses is no day, and a time that does not parse is a day
 /// with no time: either way the task still lists, as one with less to say.
+///
+/// A fixed time the offset would carry past the last day `time` holds, the
+/// end of 9999, is read as written. Moved with `to_offset`, which panics
+/// outside that range -- and the release build aborts on a panic -- one task
+/// Todoist sent with such a date ended every view that listed it, the bar's
+/// count among them, with nothing printed.
 fn day_and_time(due: &str, offset: UtcOffset) -> (String, String) {
     let Some(date) = parse_due_date(due) else {
         return (String::new(), String::new());
@@ -606,8 +621,10 @@ fn day_and_time(due: &str, offset: UtcOffset) -> (String, String) {
     if !due.ends_with('Z') {
         return (date_text(date), hh_mm(clock));
     }
-    let local = PrimitiveDateTime::new(date, clock).assume_utc().to_offset(offset);
-    (date_text(local.date()), hh_mm(local.time()))
+    match PrimitiveDateTime::new(date, clock).assume_utc().checked_to_offset(offset) {
+        Some(local) => (date_text(local.date()), hh_mm(local.time())),
+        None => (date_text(date), hh_mm(clock)),
+    }
 }
 
 /// The `HH:MM:SS` after a due value's `T`, where it has one.
@@ -686,7 +703,7 @@ fn priority_of(value: Option<&Value>) -> i64 {
 /// refuses to answer while the process has more than one thread -- time
 /// 0.3.55's src/sys/refresh_tz/unix.rs asks num_threads first, since another
 /// thread could be changing TZ under the read -- and this process has a second
-/// one after a request has looked up a host name. ureq 3.5.2 resolves a name
+/// one after a request has looked up a host name. ureq 3.6.0 resolves a name
 /// on a thread of its own whenever the request has a deadline
 /// (src/unversioned/resolver.rs, `resolve_async`), every request here has one,
 /// and a lookup that outlives its deadline leaves that thread running for
@@ -1624,7 +1641,14 @@ fn no_token_report(config_root: &std::path::Path) -> String {
 }
 
 /// Where the token came from, and how long it is. Never what it is.
-fn token_report(source: &str, chars: usize) -> String {
+///
+/// `open` is the token file where other accounts can read it, which is said
+/// with the command that closes it: the file is the one place the token can
+/// be kept private, and `install -m600` is what this report asks it be made
+/// with, but a file made with `echo` or by an editor takes the umask's mode,
+/// 0644 on most machines, and then the token it holds -- full access to the
+/// account -- is anybody's on the machine.
+fn token_report(source: &str, chars: usize, open: Option<&Path>) -> String {
     let mut out = format!("token: present ({source}, {chars} chars)\n");
     if source == "settings.json" {
         out.push_str(
@@ -1632,7 +1656,22 @@ fn token_report(source: &str, chars: usize) -> String {
              \x20       chmod 600, but settings.json cannot be relied on to stay private\n",
         );
     }
+    if let Some(path) = open {
+        out.push_str(&format!(
+            "  note: other accounts can read the token file; close it with\n\
+             \x20       chmod 600 {}\n",
+            path.display()
+        ));
+    }
     out
+}
+
+/// The token file, where it is the source and its mode lets an account
+/// other than its owner read it.
+fn token_file_open(path: &Path) -> Option<&Path> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    (meta.is_file() && meta.mode() & 0o077 != 0).then_some(path)
 }
 
 /// The one verb whose stdout is not JSON, and deliberately so: nothing parses
@@ -1664,8 +1703,10 @@ fn cmd_check(clock: Clock) -> ExitCode {
     // the token in hand came from settings.json. Left as it was: the fix is a
     // second read of a file that has already been read once, and the case is a
     // half-finished setup rather than a working one.
-    let source = if token_file_path().is_file() { "token file" } else { "settings.json" };
-    write_text(&token_report(source, tok.len_chars()));
+    let path = token_file_path();
+    let source = if path.is_file() { "token file" } else { "settings.json" };
+    let open = if source == "token file" { token_file_open(&path) } else { None };
+    write_text(&token_report(source, tok.len_chars(), open));
 
     // Printed as it goes rather than assembled and printed at the end: this
     // request can take fifteen seconds, and the lines above are what tell the
@@ -1915,6 +1956,10 @@ mod tests {
         assert_eq!(retry_budget(s(13), Duration::from_millis(1500)), None);
         assert_eq!(retry_budget(s(30), s(0)), None);
         assert_eq!(retry_budget(s(15), s(0)), None);
+        // A Retry-After of u64's largest is a wait like any too long for the
+        // deadline, never a sum that overflows.
+        assert_eq!(retry_budget(retry_after(Some("18446744073709551615")), s(1)), None);
+        assert_eq!(retry_budget(Duration::MAX, Duration::ZERO), None);
     }
 
     fn date(year: i32, month: u8, day: u8) -> Date {
@@ -2231,6 +2276,13 @@ mod tests {
             day_and_time("2026-07-03T22:30:00.000000Z", UtcOffset::UTC),
             ("2026-07-03".into(), "22:30".into())
         );
+    }
+
+    #[test]
+    fn a_fixed_time_past_the_last_day_the_clock_holds_is_read_as_written() {
+        let due = "9999-12-31T23:30:00Z";
+        assert_eq!(day_and_time(due, offset(10)), ("9999-12-31".into(), "23:30".into()));
+        assert_eq!(day_and_time(due, offset(-5)), ("9999-12-31".into(), "18:30".into()));
     }
 
     #[test]
@@ -2597,12 +2649,33 @@ mod tests {
 
     #[test]
     fn the_check_report_never_contains_the_token() {
-        let report = token_report("token file", "s3cret-token".chars().count());
+        let report = token_report("token file", "s3cret-token".chars().count(), None);
         assert!(report.contains("token: present (token file, 12 chars)"));
         assert!(!report.contains("s3cret"));
-        // Only the settings.json source gets the "chmod 600" nudge.
+        // Only the settings.json source, or a file others can read, gets
+        // the "chmod 600" nudge.
         assert!(!report.contains("chmod 600"));
-        assert!(token_report("settings.json", 40).contains("chmod 600"));
+        assert!(token_report("settings.json", 40, None).contains("chmod 600"));
+    }
+
+    #[test]
+    fn a_token_file_other_accounts_can_read_is_named_with_its_fix() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jayos-todoist-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a scratch directory");
+        let file = dir.join("todoist-token");
+        fs::write(&file, "s3cret-token\n").expect("a token file");
+        for (mode, open) in [(0o644, true), (0o640, true), (0o600, false), (0o400, false)] {
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).expect("its mode");
+            assert_eq!(token_file_open(&file).is_some(), open, "{mode:o}");
+        }
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("its mode");
+        let report = token_report("token file", 12, token_file_open(&file));
+        assert!(report.contains(&format!("chmod 600 {}", file.display())), "{report}");
+        assert!(!report.contains("s3cret"), "{report}");
+        assert_eq!(token_file_open(&dir.join("absent")), None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

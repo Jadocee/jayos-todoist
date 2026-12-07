@@ -5,32 +5,41 @@ description = "Todoist for the JayOS shell: the tasks due and to come, quick add
 # packaging/arch/PKGBUILD's pkgver to each other.
 version = "1.0.0"
 edition = "2021"
-# The highest floor any dependency declares at its newest release, which is
-# what sets it: time 0.3.55's 1.88, then ureq 3.5's 1.85. jayos-moonlander's
-# floor is 1.85, and here it would have "3" below hold time back to an older
-# release: the MSRV-aware resolver picks the newest version of each
-# dependency whose floor is not above this one, so a floor below the newest
-# releases' is a lock of older ones. The same resolver is why a dependency
-# whose next release raises its floor cannot break the build `--locked`
-# promises. Arch's rust and the rustup toolchain JayOS's bootstrap selects are
-# both above it, and JayOS's workspace, which built this before the move,
-# was at 1.89.
-rust-version = "1.88"
+# The newest stable Rust, which the build is held to and the MSRV-aware
+# resolver reads: it picks the newest version of each dependency whose floor
+# is not above this one, so a floor below the newest releases' would be a
+# lock of older ones, and the same resolver is why a dependency whose next
+# release raises its floor cannot break the build `--locked` promises. No
+# dependency declares more than 1.88, time 0.3.55's, then ureq 3.6's 1.85.
+# Arch's rust and the rustup toolchain JayOS's bootstrap selects are both at
+# 1.100.
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/Jadocee/jayos-todoist"
 resolver = "3"
 
-# Each at its newest release when the command moved here. libc for `paths`,
-# whose runtime directory is logind's /run/user/<euid>; ureq with rustls and
-# gzip and no default features, as JayOS's workspace had it, so the client is
-# Rust throughout and links no TLS library -- packaging/steps.sh's check holds
-# the release binary to linking nothing depends= does not install; time for
-# today's date in the local zone, which is all `local-offset` brings.
+# Each at its newest release. libc for `paths`, whose runtime directory is
+# logind's /run/user/<euid>; ureq with rustls, json and gzip and no default
+# features, so its TLS is rustls over AWS-LC compiled into the program, with
+# the web's certificate roots compiled in, and it links no TLS library --
+# packaging/steps.sh's check holds the release binary to linking nothing
+# depends= does not install; time for today's date in the local zone, which
+# is all `local-offset` brings.
+#
+# ureq from 3.6.0, whose `rustls` makes aws-lc-rs rustls's crypto provider in
+# ring's place: the one rustls offers the hybrid post-quantum key exchange,
+# X25519MLKEM768, first with, so a recording of what was said to Todoist is
+# not opened by a key exchange broken later. aws-lc-sys builds AWS-LC's C
+# with the C compiler alone on this target, through the cc crate; its CMake
+# builder is a fallback for targets the cc crate's build does not cover. ring
+# is built nowhere, `cargo tree` naming it nowhere, though Cargo.lock lists
+# it: rustls-webpki names it weakly, `ring?/alloc`, and Cargo writes a crate
+# named that way into the lock, to be fetched and never compiled.
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 libc = "0.2.191"
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "json", "gzip"] }
+ureq = { version = "3.6.0", default-features = false, features = ["rustls", "json", "gzip"] }
 time = { version = "0.3.55", features = ["local-offset"] }
 
 [lints.rust]
