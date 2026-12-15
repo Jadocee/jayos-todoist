@@ -23,6 +23,9 @@ program's code, read and not run.
 | `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
 | `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date | the same envelope |
 | `due-soon [minutes]` | `GET /api/v1/tasks/filter?query=today \| tomorrow&lang=en&limit=200` | what `status` prints, of the tasks due at a time in the next minutes not named before |
+| `matrix [days]` | `GET /api/v1/tasks/filter?query=overdue \| today \| next <days> days \| p1 \| p2 \| p3&lang=en&limit=200` | what `status` prints, every task of the page, by priority |
+| `calendar [days]` | `GET /api/v1/tasks/filter?query=overdue \| today \| next <days> days&lang=en&limit=200` | what `status` prints, every task of the page, by day and time |
+| `priority <id> <level>` | `POST /api/v1/tasks/<id>` with `{"priority": 5 - level}` | the envelope `complete` prints |
 
 `contract/verbs.txt` lists them, made from the dispatch in `main()`, and
 `contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
@@ -93,7 +96,8 @@ unit tests of the error's words.
 `overdue` count every task the filter matched, up to the 200 a page holds,
 where Todoist's default page of fifty would have stopped the count at fifty;
 `tasks` holds the first twenty by day, then priority, then content
-(`upcoming` and `project` hold fifty). A task is overdue when the day it falls
+(`upcoming` and `project` hold fifty, and `matrix` and `calendar` the whole
+page, in orders of their own, below). A task is overdue when the day it falls
 on is before today in the local time zone, so an evening's task is not red
 for anyone west of Greenwich. **Run**: the unit tests, and the stand-in's
 cases of the page asked for.
@@ -127,10 +131,10 @@ Todoist parses the `due_string` as a floating time, from the reference's
 *Due dates*.
 
 **An id is letters, digits, `_` and `-`.** A task's id goes into the
-request's path, so `complete`, `reopen` and `postpone` refuse one with a `/`,
-a `?` or anything else before anything is sent: `../projects` would
-otherwise ask Todoist for another path, with the token. **Run**: the unit
-test, and the stand-in's cases, which hold that nothing is sent.
+request's path, so `complete`, `reopen`, `postpone` and `priority` refuse one
+with a `/`, a `?` or anything else before anything is sent: `../projects`
+would otherwise ask Todoist for another path, with the token. **Run**: the
+unit test, and the stand-in's cases, which hold that nothing is sent.
 
 **A default project.** `add --project=<id>` is the shell's default project
 for quick add. Quick Add takes no project but the one the text names, so a
@@ -162,14 +166,79 @@ a day's task, a time fixed to a zone and one floating on a clock ten hours
 ahead, a second run, a moved task, the record's pruning and its mode, a lead
 past a day, a failure, and a record that cannot be kept.
 
+**`matrix` is the tasks an Eisenhower matrix sorts.** Every open task that
+is overdue, due today or due in the window, and every one marked p1, p2 or
+p3 whatever its date, or with none. `matrix 7`, the default, is the overdue,
+today and the six days after, the window `upcoming 7` has; any number from
+1 to 28 is taken, a larger one is 28, one below 1 is 1, and one that is not
+a number is 7. The filter asks Todoist for `overdue | today | next N days |
+p1 | p2 | p3`, `today` alone where the window is a day, and the program then
+keeps exactly the matrix by each task's `day` and `priority`, as `upcoming`
+keeps its window: a p4 task with no date, or due past the window, is the
+backlog, and is left out. It prints what `status` prints, with every task of
+the page of 200, so `count` is the number listed and `overdue` the overdue
+among them, sorted by priority, the highest first, then by day, the dated
+before the undated, then by content. Which quadrant a task goes in is the
+shell's to say: this lists, and `priority` sets. Kept as
+`matrix-<days>.json`. **Run**: the unit tests of the filter, the window, the
+backlog, the order and the page, and `tests/shell/test-api.sh` over a task
+on each edge of the window, a p4 and a p1 to p3 with no date and with a date
+past it, windows from -3 to 90 and one that is not a number, a page of 200,
+and the last answer served and not served. **Read**: that Todoist's filters
+take `overdue`, `today`, `next N days`, `p1` to `p3` and `|` for "or", and
+that `p4` is no priority, from its help, *Introduction to filters*, which
+the reference does not reproduce; and that a page holds 200 at most, from
+the reference's *Get Tasks By Filter*.
+
+**`calendar` is the days a calendar marks.** The overdue, today's and those
+of the days after it to the window's end, each with its `day` and `time` on
+this machine's clock. `calendar 42`, the default, is today and the
+forty-one days after, six weeks; any number from 1 to 92 is taken, a larger
+one is 92, one below 1 is 1, and one that is not a number is 42. Unlike
+`upcoming`, the overdue are listed, since a calendar marks the days gone
+that still hold a task; an undated task falls on no day, and is not. The
+filter asks for `overdue | today | next N days`, `overdue | today` where the
+window is a day, and the program keeps exactly the window by each task's
+`day`. Every task of the page is listed, by day; within a day, those due on
+the day first, then those due at a time, by time; of one time the most
+urgent first; and then by content. Kept as `calendar-<days>.json`. **Run**:
+the unit tests of the filter, the window, the order and the page, and the
+stand-in's cases over the window's edges, a task past it marked p1, a time
+fixed to a zone on a clock ten hours ahead, windows from 0 to 200 and one
+that is not a number, a page of 200, and the last answer served and not
+served. **Read**: the filter's words, from the same help.
+
+**`priority` sets a task's priority, p1 the highest.** It takes the level as
+Todoist's apps name it, `1` to `4` or `p1` to `p4` in either case, and sends
+the API's number for it, `{"priority": 5 - level}` and nothing else, in one
+`POST /api/v1/tasks/<id>`: `p1` is sent as 4. Every task this program prints
+keeps the API's number in its `priority` key, as it always has. The task is
+not read first, as `postpone` reads it: an update that names its priority
+alone leaves its date as it was, so a repeating task is changed as any
+other. No token, an id that is not one and a level that is not one of the
+eight spellings are each refused before anything is sent, saying `no token
+configured`, `priority needs a task id` or `priority takes 1, 2, 3 or 4, or
+p1 to p4, p1 the highest`, and a level with a word after it is no level. A
+request that fails says `could not set the task's priority:` and the word
+`status` would, and exits 1, as `postpone`'s does. **Run**: the unit tests
+of the level and the body, `tests/shell/test-cli.sh` with no token, and the
+stand-in's cases of every spelling, a repeating task, each refusal with
+nothing sent, a 404, a 500, a 401, no answer and a 429. **Read**: from the
+reference's *Update Task*, that `priority` runs "from 1 (normal) to 4
+(urgent)", that a field left out is kept ("Omit this field to keep it
+unchanged"), and that the update answers 200 with the task. That the 4 it
+calls urgent is the p1 Todoist's apps show is not said there, and stands on
+the apps, where p1 is the most urgent of the four.
+
 ## Offline
 
 **The last good answer is kept, and shown marked.** Each answer `status`,
-`upcoming`, `project` and `projects` read from Todoist is kept as it was
-printed, with `cached_at`, the moment it was read, under
+`upcoming`, `project`, `projects`, `matrix` and `calendar` read from Todoist
+is kept as it was printed, with `cached_at`, the moment it was read, under
 `$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/` where that is
 unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
-`project-<id>.json` and `projects.json`, each 0600 in a directory of 0700,
+`project-<id>.json`, `projects.json`, `matrix-<days>.json` and
+`calendar-<days>.json`, each 0600 in a directory of 0700,
 which holds `due-soon`'s record beside them.
 Where Todoist cannot be asked -- nothing answers, an answer is cut short or
 is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
@@ -191,15 +260,17 @@ serves it and each that does not, the file's mode and contents, each view's
 file, a link, an open directory, a relative `XDG_CACHE_HOME` and a file that
 does not read; and the unit tests of which failures serve it.
 
-**A change made offline is not queued.** `complete`, `add`, `reopen` and
-`postpone` that cannot reach Todoist fail, and say so, rather than being kept
-to send later. A write that failed may still have run, since a deadline that
+**A change made offline is not queued.** `complete`, `add`, `reopen`,
+`postpone` and `priority` that cannot reach Todoist fail, and say so, rather
+than being kept to send later. A write that failed may still have run, since a deadline that
 passed after the request went says nothing of whether Todoist acted on it,
 and the REST endpoints these verbs use have nothing that makes sending one
 again safe: Todoist's reference says the API ignores `X-Request-Id`, and
 that a retry runs once only as a Sync command, by its command UUID. A close
 sent twice moves a repeating task on by two dates, and an add sent twice
-makes two tasks. Queuing safely would mean making every change a second
+makes two tasks. A priority set twice is the same priority, but one queued
+while the network was down could land after a change the person has made in
+Todoist since, and undo it. Queuing safely would mean making every change a second
 way, through Sync commands whose UUIDs are kept until they are answered, for
 the minutes a network is down. **Read**: the reference's *Request IDs* and
 *Command UUID*.
@@ -309,8 +380,33 @@ dataflow analysis put back; `-x` dropped; `-P SCRIPTDIR` dropped; a tree with
 no scripts let through; the list cut to tracked files; its shebang test
 narrowed; links read; and the step's call removed.
 
+For 1.1.0's `matrix`, `calendar` and `priority`, with Rust 1.100.1:
+`cargo test`, 92 passing, 72 of the program's, eleven of them the three
+verbs', and 20 of `support`'s; `tests/shell/test-cli.sh`, 50, twelve of them
+the three verbs'; `tests/shell/test-api.sh`, 237, seventy-three of them the
+three verbs'; rustfmt's check and Clippy over every target with every
+warning an error, finding nothing; and `tools/check.sh` whole, exit 0 with
+no case left unexercised, in an Arch container with ShellCheck 0.12.0, which
+found nothing at warning or above in the eleven scripts. The stand-in needed
+nothing new: it answers whatever route a case's scenario names, the filter
+and a task's update among them. Forty-two mutations of the three verbs and
+of what they share with the others were made, each put back, and each was
+caught by `cargo test`, `tests/shell/test-cli.sh` or
+`tests/shell/test-api.sh`: each filter missing a part, three ways, or the
+calendar's asking for `next 1 days`; the matrix dropping p3, keeping every
+dated p4, keeping the undated p4, or keeping p4s alone; the calendar
+dropping the overdue or ignoring the window's end; the window's end taken as
+inside it; `upcoming` taking the overdue through the window it now shares;
+each order turned or its keys swapped, six ways; each list cut to fifty, or
+sorted by day; each kept under another name; each clamped at the other's
+most, a window of none let through, and each default moved; a level of 0 or
+5, or `pp1`, taken, and `P1` refused; the body sending the level as typed,
+the scale off by one, or a date beside the priority; any id sent; a level
+that is not one sent as p4; a failure exiting 0; the id refused before the
+token; a word after the level dropped; the unknown verb's list without the
+three; and the filter asked without `lang`.
+
 Read and not run: every request against Todoist itself, which no test here
-makes; makepkg over either recipe; and ShellCheck over the scripts here,
-which has not run at all -- its first run, in the release workflow or on a
-machine that has it, may find something at warning to mend before a release
-passes.
+makes, the three verbs' among them; and makepkg over either recipe.
+ShellCheck 0.12.0 has run over the scripts here since 1.0.1's last commit,
+finding nothing at warning or above, where this said it had not run.

@@ -14,6 +14,11 @@
 //!                                       each named once, for reminders
 //!     jayos-todoist add --project=<id> <text...>   into a project, where the
 //!                                       text names none
+//!     jayos-todoist matrix [days]       every task due by the days ahead, or
+//!                                       p1 to p3 whenever, as status prints
+//!     jayos-todoist calendar [days]     the overdue, today's and the days
+//!                                       ahead's, as status prints
+//!     jayos-todoist priority <task-id> <1-4 | p1-p4>   p1 the highest
 //!
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
@@ -41,11 +46,12 @@
 //! WHAT THE CALLERS READ
 //!
 //! JayOS's top bar, Todoist popup and page, launcher and reminders run this
-//! command, and read what contract/ lists and nothing else: the verbs, the
-//! keys of each document and of each task and project in it, and the
-//! envelope `complete`, `add`, `reopen` and `postpone` print, which the popup
-//! reads to say a change that did not happen. contract/README.md says which
-//! file holds which, and tools/contract.sh makes them from this code.
+//! command, and its matrix and calendar from 1.1.0, and read what contract/
+//! lists and nothing else: the verbs, the keys of each document and of each
+//! task and project in it, and the envelope `complete`, `add`, `reopen`,
+//! `postpone` and `priority` print, which the popup reads to say a change
+//! that did not happen. contract/README.md says which file holds which, and
+//! tools/contract.sh makes them from this code.
 //!
 //! The last good answer of each view is kept, 0600, under
 //! `$XDG_CACHE_HOME/jayos-todoist`, and printed marked `stale` when Todoist
@@ -60,6 +66,7 @@ use jayos_todoist::support::{cli::Args, emit, paths};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -107,8 +114,25 @@ const MAX_LISTED: usize = 50;
 /// a count of what is due made from a page of fifty stops at fifty.
 const PAGE: &str = "200";
 
-/// The longest window `upcoming` looks ahead, in days: four weeks.
+/// How many tasks `matrix` and `calendar` list: the whole page. The matrix
+/// sorts every task it is given into a quadrant, and the calendar marks
+/// every day a task falls on, so a task cut from the list would be one
+/// missing from a quadrant or a day, where `status` and `upcoming` only
+/// scroll. PAGE, as a number; a unit test holds the two to each other.
+const MAX_PAGE: usize = 200;
+
+/// The longest window `upcoming` and `matrix` look ahead, in days: four
+/// weeks.
 const MAX_DAYS: i64 = 28;
+
+/// The window `calendar` looks ahead where none is given: six weeks, the
+/// forty-two days a month drawn in six rows of seven holds.
+const CALENDAR_DAYS: i64 = 42;
+
+/// The longest window `calendar` looks ahead: ninety-two days, the most
+/// three months in a row hold. Bounded, as `upcoming`'s is, so that the page
+/// of 200 is spent on the months a calendar shows and not on next year's.
+const MAX_CALENDAR_DAYS: i64 = 92;
 
 // ── the token ────────────────────────────────────────────────────────────────
 
@@ -488,11 +512,14 @@ fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
 struct Task {
     id: String,
     content: String,
+    /// Todoist's API's scale, 4 for p1, the highest, down to 1 for p4, as
+    /// the shell has always read it; `api_priority` turns a level to it.
     priority: i64,
     due: String,
     url: String,
     /// The day the task falls on, `YYYY-MM-DD`, on this machine's clock, and
-    /// empty for a task with no date. `upcoming` heads its days with it.
+    /// empty for a task with no date. `upcoming` heads its days with it,
+    /// and `calendar` is the days it marks.
     day: String,
     /// The time it is due, `HH:MM` on this machine's clock, and empty for a
     /// task due on a day rather than at a time.
@@ -522,6 +549,17 @@ fn fetch_tasks_with(
     offset: UtcOffset,
     get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
 ) -> Result<Vec<Task>, ReqError> {
+    fetch_filter_with("today | overdue", offset, get)
+}
+
+/// A page of the tasks a Todoist filter finds, through `get`, each with the
+/// day and time it falls on a clock `offset` from UTC. Every view that asks
+/// a filter asks it here, so that each asks it the one way.
+fn fetch_filter_with(
+    query: &str,
+    offset: UtcOffset,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
     // `query`, not `filter`, and `lang` alongside it.
     //
     // v1's filter endpoint takes ?query=...&lang=en. It was once written as
@@ -531,8 +569,7 @@ fn fetch_tasks_with(
     //
     // `limit`, so that the count is of everything due rather than of
     // Todoist's default page of fifty.
-    let data =
-        get("/tasks/filter", &[("query", "today | overdue"), ("lang", "en"), ("limit", PAGE)])?;
+    let data = get("/tasks/filter", &[("query", query), ("lang", "en"), ("limit", PAGE)])?;
     Ok(normalise(task_array(&data, &["results", "items"]), offset))
 }
 
@@ -692,6 +729,18 @@ fn priority_of(value: Option<&Value>) -> i64 {
     }
 }
 
+/// The `priority` Todoist's API stores for the level a person sees, p1 to
+/// p4: 4 for p1, the highest, down to 1 for p4, none.
+///
+/// The two scales run opposite ways, and a task printed here keeps the
+/// API's in its `priority` key, as it always has, while `priority` takes
+/// the level as Todoist's own apps name it, so that `p1` typed is p1 set.
+/// One function between them, so that the verb that sets a priority and the
+/// matrix that reads one cannot each turn the scale its own way.
+fn api_priority(level: i64) -> i64 {
+    5 - level
+}
+
 /// The local clock: its offset from UTC, and today's date by it.
 ///
 /// Today on this machine's clock, as `date.today()` in the Python was: a task
@@ -765,19 +814,47 @@ fn parse_due_date(due: &str) -> Option<Date> {
     .ok()
 }
 
-/// Due date first, priority second.
+/// How a view orders its tasks before it cuts them to its length.
+type Order = fn(&Task, &Task) -> Ordering;
+
+/// Due date first, priority second: `status`, `upcoming` and `project`.
 ///
 /// These were the other way round once, which buries an overdue p4 below a p1
 /// due later today -- the opposite of useful. Todoist's own clients sort by
 /// date. Undated tasks sort last, since "9999" is
 /// after any real date.
-fn sort_tasks(tasks: &mut [Task]) {
-    tasks.sort_by(|a, b| {
-        due_sort_key(a)
-            .cmp(&due_sort_key(b))
-            .then_with(|| b.priority.cmp(&a.priority))
-            .then_with(|| a.content.cmp(&b.content))
-    });
+fn by_day(a: &Task, b: &Task) -> Ordering {
+    due_sort_key(a)
+        .cmp(&due_sort_key(b))
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| a.content.cmp(&b.content))
+}
+
+/// Priority first, highest first, then the day, dated before undated:
+/// `matrix`.
+///
+/// The other way round from `by_day`, since the matrix's quadrants are
+/// priorities and a day is only a hint within one: read in this order, each
+/// quadrant's tasks come together, the soonest first.
+fn by_priority(a: &Task, b: &Task) -> Ordering {
+    b.priority
+        .cmp(&a.priority)
+        .then_with(|| due_sort_key(a).cmp(&due_sort_key(b)))
+        .then_with(|| a.content.cmp(&b.content))
+}
+
+/// The day, then within it the tasks due on the day before those due at a
+/// time, the times in order, then the most urgent of a time first: `calendar`.
+///
+/// A day's own tasks lead because they are the day's whole; a time is a
+/// moment in it. An empty `time` sorts before any `HH:MM`, which is how the
+/// first comes before the second.
+fn by_time(a: &Task, b: &Task) -> Ordering {
+    due_sort_key(a)
+        .cmp(&due_sort_key(b))
+        .then_with(|| a.time.cmp(&b.time))
+        .then_with(|| b.priority.cmp(&a.priority))
+        .then_with(|| a.content.cmp(&b.content))
 }
 
 fn due_sort_key(task: &Task) -> String {
@@ -793,8 +870,9 @@ fn due_sort_key(task: &Task) -> String {
 /// What TopBar.qml and TodoistPopup.qml parse. Field order as the Python
 /// printed it.
 ///
-/// `upcoming`, `project` and `due-soon` print the same object, so that the
-/// popup reads each of its views one way, and the reminders theirs.
+/// `upcoming`, `project`, `due-soon`, `matrix` and `calendar` print the same
+/// object, so that the popup reads each of its views one way, the reminders
+/// theirs, and the matrix and the calendar theirs.
 ///
 /// The two keys after `error` were added since, and say whether the tasks
 /// are the last good answer rather than this one. A stale answer keeps
@@ -832,13 +910,15 @@ fn status_error(error: &ReqError) -> String {
     }
 }
 
-/// Tasks as a view prints them: sorted, counted, and cut to `max`.
+/// Tasks as a view prints them: put in `order`, counted, and cut to `max`.
 ///
 /// Counted over everything given, not over what is sent: the badge says how
 /// much is due, and truncating the list must not quietly change the number
-/// next to the icon.
-fn view(mut tasks: Vec<Task>, today: Date, max: usize) -> Status {
-    sort_tasks(&mut tasks);
+/// next to the icon. Where `max` is MAX_PAGE, as `matrix`'s and
+/// `calendar`'s is, nothing a page holds is cut, and the count is the
+/// number listed.
+fn view(mut tasks: Vec<Task>, today: Date, max: usize, order: Order) -> Status {
+    tasks.sort_by(order);
     let count = tasks.len();
     let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
     tasks.truncate(max);
@@ -850,6 +930,7 @@ fn view(mut tasks: Vec<Task>, today: Date, max: usize) -> Status {
 /// marked stale; or why it found none.
 fn print_view(
     max: usize,
+    order: Order,
     clock: Clock,
     kept_as: &str,
     fetch: impl FnOnce(&Api, &Token) -> Result<Vec<Task>, ReqError>,
@@ -859,7 +940,7 @@ fn print_view(
     };
     match fetch(&Api::new(), &tok) {
         Ok(tasks) => {
-            let shown = view(tasks, clock.today, max);
+            let shown = view(tasks, clock.today, max, order);
             keep(kept_as, &shown, clock.now);
             emit::json(&shown)
         }
@@ -878,7 +959,9 @@ fn print_view(
 }
 
 fn cmd_status(clock: Clock) -> ExitCode {
-    print_view(MAX_TASKS, clock, "status.json", |api, tok| fetch_tasks(api, tok, clock.offset))
+    print_view(MAX_TASKS, by_day, clock, "status.json", |api, tok| {
+        fetch_tasks(api, tok, clock.offset)
+    })
 }
 
 // ── upcoming ─────────────────────────────────────────────────────────────────
@@ -890,10 +973,17 @@ fn cmd_status(clock: Clock) -> ExitCode {
 /// listing them again here would put last week at the top of next week. So
 /// are undated ones, which fall on no day.
 fn cmd_upcoming(days: i64, clock: Clock) -> ExitCode {
-    let days = days.clamp(1, MAX_DAYS);
-    print_view(MAX_LISTED, clock, &format!("upcoming-{days}.json"), |api, tok| {
+    let days = window_days(days, MAX_DAYS);
+    print_view(MAX_LISTED, by_day, clock, &format!("upcoming-{days}.json"), |api, tok| {
         fetch_upcoming_with(clock, days, |path, params| api.get(path, tok, params))
     })
+}
+
+/// The days a window looks ahead: those asked, from one to `most`. A window
+/// of none would ask Todoist for nothing, and the most keeps a page of 200
+/// to the days a view shows.
+fn window_days(days: i64, most: i64) -> i64 {
+    days.clamp(1, most)
 }
 
 /// The filter that finds the next `days` days.
@@ -915,21 +1005,114 @@ fn fetch_upcoming_with(
     days: i64,
     get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
 ) -> Result<Vec<Task>, ReqError> {
-    let query = upcoming_query(days);
-    let data = get("/tasks/filter", &[("query", &query), ("lang", "en"), ("limit", PAGE)])?;
-    let tasks = normalise(task_array(&data, &["results", "items"]), clock.offset);
+    let tasks = fetch_filter_with(&upcoming_query(days), clock.offset, get)?;
     Ok(within_days(tasks, clock.today, days))
+}
+
+/// The day after the last of the `days` days that begin `today`, which a
+/// window's days fall before; `None` past the last day the clock holds.
+fn window_end(today: Date, days: i64) -> Option<Date> {
+    today.checked_add(time::Duration::days(days))
+}
+
+/// Whether a task falls on a day before `end`: one of the window that ends
+/// there, or an earlier one, which is overdue. An undated task falls on no
+/// day, and a window with no end, past the clock's last day, holds none, as
+/// `within_days` holds none of it.
+fn falls_before(task: &Task, end: Option<Date>) -> bool {
+    match (parse_due_date(&task.day), end) {
+        (Some(day), Some(end)) => day < end,
+        _ => false,
+    }
 }
 
 /// The tasks that fall on today or one of the `days - 1` days after it.
 fn within_days(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
-    let Some(end) = today.checked_add(time::Duration::days(days)) else {
-        return Vec::new();
-    };
-    tasks
-        .into_iter()
-        .filter(|t| parse_due_date(&t.day).is_some_and(|day| day >= today && day < end))
-        .collect()
+    let end = window_end(today, days);
+    tasks.into_iter().filter(|t| falls_before(t, end) && !is_overdue(t, today)).collect()
+}
+
+// ── matrix ───────────────────────────────────────────────────────────────────
+
+/// The tasks an Eisenhower matrix sorts: every open task due by the end of
+/// the next `days` days, the overdue among them, and every one marked p1, p2
+/// or p3 whenever it falls, or on no day.
+///
+/// The matrix's quadrants are priorities, so a task the person marked
+/// important belongs in it whatever its date; a date only says how urgent.
+/// A p4 task with no date, or due past the window, is the backlog, and is
+/// left out. Which quadrant a task goes in is the shell's to say: this
+/// lists, and `priority` sets.
+///
+/// Every one the page holds is listed, by priority, the highest first.
+fn cmd_matrix(days: i64, clock: Clock) -> ExitCode {
+    let days = window_days(days, MAX_DAYS);
+    print_view(MAX_PAGE, by_priority, clock, &format!("matrix-{days}.json"), |api, tok| {
+        fetch_matrix_with(clock, days, |path, params| api.get(path, tok, params))
+    })
+}
+
+/// The filter that finds the matrix's tasks: the calendar's days, and the
+/// three priorities above none, whenever they fall.
+fn matrix_query(days: i64) -> String {
+    format!("{} | p1 | p2 | p3", calendar_query(days))
+}
+
+fn fetch_matrix_with(
+    clock: Clock,
+    days: i64,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let tasks = fetch_filter_with(&matrix_query(days), clock.offset, get)?;
+    Ok(in_matrix(tasks, clock.today, days))
+}
+
+/// Of `tasks`, those the matrix sorts: each above p4, and each p4 that falls
+/// before the window's end. Kept here as `within_days` keeps `upcoming`'s,
+/// so that the list is exactly the matrix's whatever Todoist's `next N days`
+/// takes its edges to be.
+fn in_matrix(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
+    let end = window_end(today, days);
+    tasks.into_iter().filter(|t| t.priority >= api_priority(3) || falls_before(t, end)).collect()
+}
+
+// ── calendar ─────────────────────────────────────────────────────────────────
+
+/// The tasks a calendar marks on its days: the overdue, today's, and those
+/// of the days after it to the end of the next `days` days, each with the
+/// day and the time it falls on, by day.
+///
+/// The overdue are listed, where `upcoming` leaves them to `status`: a
+/// calendar marks the days already gone that still hold a task. Every one
+/// the page holds is listed, since a task cut from the list is a day left
+/// unmarked.
+fn cmd_calendar(days: i64, clock: Clock) -> ExitCode {
+    let days = window_days(days, MAX_CALENDAR_DAYS);
+    print_view(MAX_PAGE, by_time, clock, &format!("calendar-{days}.json"), |api, tok| {
+        fetch_calendar_with(clock, days, |path, params| api.get(path, tok, params))
+    })
+}
+
+/// The filter that finds the calendar's tasks: the overdue, and the days
+/// `upcoming_query` finds, today joined to them for the reason it says.
+fn calendar_query(days: i64) -> String {
+    format!("overdue | {}", upcoming_query(days))
+}
+
+fn fetch_calendar_with(
+    clock: Clock,
+    days: i64,
+    get: impl FnOnce(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let tasks = fetch_filter_with(&calendar_query(days), clock.offset, get)?;
+    Ok(in_calendar(tasks, clock.today, days))
+}
+
+/// Of `tasks`, those that fall before the window's end, the overdue among
+/// them: exactly the calendar's, whatever the filter's edges.
+fn in_calendar(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
+    let end = window_end(today, days);
+    tasks.into_iter().filter(|t| falls_before(t, end)).collect()
 }
 
 // ── projects ─────────────────────────────────────────────────────────────────
@@ -1019,7 +1202,7 @@ fn cmd_project(project_id: Option<&str>, clock: Clock) -> ExitCode {
             ..Status::default()
         });
     }
-    print_view(MAX_LISTED, clock, &format!("project-{project_id}.json"), |api, tok| {
+    print_view(MAX_LISTED, by_day, clock, &format!("project-{project_id}.json"), |api, tok| {
         fetch_project_with(&project_id, clock.offset, |path, params| api.get(path, tok, params))
     })
 }
@@ -1509,6 +1692,54 @@ fn postpone_body(task: &Value, target: Date) -> Result<Value, &'static str> {
     }
 }
 
+// ── priority ─────────────────────────────────────────────────────────────────
+
+/// Set a task's priority: `1` to `4`, or `p1` to `p4`, p1 the highest, as
+/// Todoist's own apps name them. What the matrix runs to move a task from
+/// one quadrant to another.
+///
+/// One request and no read first, unlike `postpone`: a priority is a field
+/// of its own, and an update that names it alone leaves the task's date,
+/// and a repeating task's rule, as they were, so no task has to be told
+/// apart. The level is refused before anything is sent, as an id is.
+fn cmd_priority(task_id: Option<&str>, level: &str) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("priority needs a task id");
+    }
+    let Some(level) = priority_level(level) else {
+        return emit::failure("priority takes 1, 2, 3 or 4, or p1 to p4, p1 the highest");
+    };
+    match Api::new().post(&format!("/tasks/{task_id}"), &tok, Some(&priority_body(level))) {
+        Ok(_) => emit::success(),
+        Err(error) => {
+            emit::failure(format!("could not set the task's priority: {}", status_error(&error)))
+        }
+    }
+}
+
+/// The level `text` names, 1 the highest to 4: a digit, or the same with a
+/// `p` before it, in either case, as Todoist writes `p1` and a person may
+/// type `P1`. `None` for anything else, a `p0` or a `5` among it, which
+/// Todoist has no level for.
+fn priority_level(text: &str) -> Option<i64> {
+    let text = text.trim().to_ascii_lowercase();
+    let digit = text.strip_prefix('p').unwrap_or(&text);
+    match digit {
+        "1" | "2" | "3" | "4" => digit.parse().ok(),
+        _ => None,
+    }
+}
+
+/// The update that gives a task `level`, in the API's scale, and nothing
+/// else.
+fn priority_body(level: i64) -> Value {
+    serde_json::json!({ "priority": api_priority(level) })
+}
+
 // ── add ──────────────────────────────────────────────────────────────────────
 
 /// The words that mean the text already carries a date.
@@ -1754,19 +1985,27 @@ fn main() -> ExitCode {
         "reopen" => cmd_reopen(args.positional(0)),
         // The words after the id, joined, so that `postpone <id> next week`
         // reads as it is typed.
-        "postpone" => {
-            cmd_postpone(args.positional(0), &args.rest().get(1..).unwrap_or(&[]).join(" "), clock)
-        }
+        "postpone" => cmd_postpone(args.positional(0), &after_the_id(&args), clock),
         "due-soon" => cmd_due_soon(args.positional_number(0, 10), clock),
+        "matrix" => cmd_matrix(args.positional_number(0, 7), clock),
+        "calendar" => cmd_calendar(args.positional_number(0, CALENDAR_DAYS), clock),
+        // Joined as postpone's are, so that a level with a word after it is
+        // no level and is refused, rather than set with the word dropped.
+        "priority" => cmd_priority(args.positional(0), &after_the_id(&args)),
         other => emit::unknown_command(
             &args.program,
             other,
             &[
                 "status", "complete", "check", "add", "search", "upcoming", "project", "projects",
-                "reopen", "postpone", "due-soon",
+                "reopen", "postpone", "due-soon", "matrix", "calendar", "priority",
             ],
         ),
     }
+}
+
+/// The words after a verb's task id, joined by a space.
+fn after_the_id(args: &Args) -> String {
+    args.rest().get(1..).unwrap_or(&[]).join(" ")
 }
 
 #[cfg(test)]
@@ -2156,14 +2395,14 @@ mod tests {
 
     #[test]
     fn due_date_first_priority_second_content_third() {
-        let mut tasks = vec![
+        let mut tasks = [
             task("2026-08-30", 4, "tomorrow, urgent"),
             task("2026-08-28", 1, "overdue, no priority"),
             task("2026-08-29", 2, "today, p3"),
             task("2026-08-29", 4, "today, p1"),
             task("2026-08-29", 4, "today, p1, later alphabetically"),
         ];
-        sort_tasks(&mut tasks);
+        tasks.sort_by(by_day);
         assert_eq!(
             tasks.iter().map(|t| t.content.as_str()).collect::<Vec<_>>(),
             vec![
@@ -2180,8 +2419,8 @@ mod tests {
     fn undated_tasks_sort_last() {
         // "9999" beats any real date lexicographically, which is the whole
         // trick -- and it has to keep working past the year 3000.
-        let mut tasks = vec![task("", 4, "someday"), task("2999-01-01", 1, "the far future")];
-        sort_tasks(&mut tasks);
+        let mut tasks = [task("", 4, "someday"), task("2999-01-01", 1, "the far future")];
+        tasks.sort_by(by_day);
         assert_eq!(tasks[0].content, "the far future");
         assert_eq!(tasks[1].content, "someday");
     }
@@ -2190,11 +2429,11 @@ mod tests {
     fn a_time_on_the_due_date_does_not_change_the_order() {
         // The key is the first ten characters, so an evening task does not
         // sort below tomorrow's morning one.
-        let mut tasks = vec![
+        let mut tasks = [
             task("2026-08-29T23:00:00", 1, "tonight"),
             task("2026-08-29T08:00:00", 1, "this morning"),
         ];
-        sort_tasks(&mut tasks);
+        tasks.sort_by(by_day);
         // Same day, same priority: content decides, and the times are ignored.
         assert_eq!(tasks[0].content, "this morning");
     }
@@ -2233,7 +2472,7 @@ mod tests {
     fn the_count_is_everything_due_not_everything_sent() {
         let mut tasks: Vec<Task> =
             (0..25).map(|i| task("2026-08-28", 1, &format!("task {i:02}"))).collect();
-        sort_tasks(&mut tasks);
+        tasks.sort_by(by_day);
         let today = date(2026, 8, 29);
         let count = tasks.len();
         let overdue = tasks.iter().filter(|t| is_overdue(t, today)).count();
@@ -2381,7 +2620,7 @@ mod tests {
     fn a_view_counts_everything_and_lists_its_most() {
         let tasks: Vec<Task> =
             (0..60).map(|i| task("2026-12-04", 1, &format!("t{i:02}"))).collect();
-        let shown = view(tasks, date(2026, 12, 3), MAX_LISTED);
+        let shown = view(tasks, date(2026, 12, 3), MAX_LISTED, by_day);
         assert_eq!((shown.count, shown.overdue, shown.tasks.len()), (60, 0, 50));
         assert!(shown.configured);
     }
@@ -2414,6 +2653,228 @@ mod tests {
             serde_json::to_string(&Projects::default()).expect("a plain struct"),
             r#"{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}"#
         );
+    }
+
+    // ── matrix and calendar ──────────────────────────────────────────────────
+
+    fn contents(tasks: &[Task]) -> Vec<&str> {
+        tasks.iter().map(|t| t.content.as_str()).collect()
+    }
+
+    #[test]
+    fn a_window_is_a_day_at_least_and_its_most_at_most() {
+        for (asked, most, days) in [
+            (7, MAX_DAYS, 7),
+            (28, MAX_DAYS, 28),
+            (29, MAX_DAYS, 28),
+            (90, MAX_DAYS, 28),
+            (1, MAX_DAYS, 1),
+            (0, MAX_DAYS, 1),
+            (-3, MAX_DAYS, 1),
+            (i64::MIN, MAX_DAYS, 1),
+            (CALENDAR_DAYS, MAX_CALENDAR_DAYS, 42),
+            (92, MAX_CALENDAR_DAYS, 92),
+            (93, MAX_CALENDAR_DAYS, 92),
+            (i64::MAX, MAX_CALENDAR_DAYS, 92),
+            (0, MAX_CALENDAR_DAYS, 1),
+        ] {
+            assert_eq!(window_days(asked, most), days, "{asked} of at most {most}");
+        }
+    }
+
+    #[test]
+    fn the_matrix_asks_for_the_window_and_p1_to_p3() {
+        assert_eq!(matrix_query(7), "overdue | today | next 7 days | p1 | p2 | p3");
+        assert_eq!(matrix_query(28), "overdue | today | next 28 days | p1 | p2 | p3");
+        // `next 1 days` is not asked: today alone is the window, as
+        // `upcoming 1`'s is.
+        assert_eq!(matrix_query(1), "overdue | today | p1 | p2 | p3");
+        let mut asked = Vec::new();
+        let today = date(2026, 12, 3);
+        let clock = Clock { offset: UtcOffset::UTC, today, now: today.midnight().assume_utc() };
+        let _ = fetch_matrix_with(clock, 7, |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(serde_json::json!({ "results": [] }))
+        });
+        assert_eq!(
+            asked,
+            [
+                r#"/tasks/filter [("query", "overdue | today | next 7 days | p1 | p2 | p3"), ("lang", "en"), ("limit", "200")]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn the_calendar_asks_for_the_overdue_and_the_window() {
+        assert_eq!(calendar_query(42), "overdue | today | next 42 days");
+        assert_eq!(calendar_query(92), "overdue | today | next 92 days");
+        assert_eq!(calendar_query(1), "overdue | today");
+        let mut asked = Vec::new();
+        let today = date(2026, 12, 3);
+        let clock = Clock { offset: UtcOffset::UTC, today, now: today.midnight().assume_utc() };
+        let _ = fetch_calendar_with(clock, 42, |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(serde_json::json!({ "results": [] }))
+        });
+        assert_eq!(
+            asked,
+            [
+                r#"/tasks/filter [("query", "overdue | today | next 42 days"), ("lang", "en"), ("limit", "200")]"#
+            ]
+        );
+    }
+
+    #[test]
+    fn the_matrix_keeps_the_window_and_p1_to_p3_and_leaves_the_backlog() {
+        let today = date(2026, 12, 3);
+        let tasks = vec![
+            task("2026-11-20", 1, "overdue, p4"),
+            task("2026-12-03", 1, "today, p4"),
+            task("2026-12-09T08:00:00", 1, "the seventh day, p4"),
+            task("2026-12-10", 1, "the eighth day, p4"),
+            task("", 1, "no date, p4"),
+            task("nonsense", 1, "no date that reads, p4"),
+            task("", 4, "no date, p1"),
+            task("", 3, "no date, p2"),
+            task("", 2, "no date, p3"),
+            task("2027-03-01", 2, "next year, p3"),
+            task("2027-03-01", 4, "next year, p1"),
+        ];
+        assert_eq!(
+            contents(&in_matrix(tasks, today, 7)),
+            [
+                "overdue, p4",
+                "today, p4",
+                "the seventh day, p4",
+                "no date, p1",
+                "no date, p2",
+                "no date, p3",
+                "next year, p3",
+                "next year, p1",
+            ]
+        );
+        let one = in_matrix(vec![task("2026-12-04", 1, "tomorrow, p4")], today, 1);
+        assert!(one.is_empty(), "a window of one day is today alone");
+    }
+
+    #[test]
+    fn the_calendar_keeps_the_overdue_and_the_window_and_nothing_undated() {
+        let today = date(2026, 12, 3);
+        let tasks = vec![
+            task("2026-11-01", 1, "overdue"),
+            task("2026-12-03", 1, "today"),
+            task("2026-12-05T23:59:00", 1, "the third day"),
+            task("2026-12-06", 1, "the fourth day"),
+            task("2026-12-06", 4, "the fourth day, p1"),
+            task("", 4, "no date, p1"),
+        ];
+        assert_eq!(contents(&in_calendar(tasks, today, 3)), ["overdue", "today", "the third day"]);
+    }
+
+    #[test]
+    fn a_window_past_the_clocks_last_day_holds_nothing() {
+        let last = date(9999, 12, 31);
+        assert_eq!(window_end(last, 1), None);
+        assert!(!falls_before(&task("9999-12-31", 1, "x"), window_end(last, 1)));
+        assert!(!falls_before(&task("", 1, "x"), window_end(date(2026, 12, 3), 7)));
+        assert!(falls_before(&task("2026-12-09", 1, "x"), window_end(date(2026, 12, 3), 7)));
+        assert!(!falls_before(&task("2026-12-10", 1, "x"), window_end(date(2026, 12, 3), 7)));
+    }
+
+    #[test]
+    fn the_matrix_sorts_by_priority_then_day_dated_first() {
+        let mut tasks = vec![
+            task("2026-12-05", 1, "p4, soon"),
+            task("", 4, "p1, no date"),
+            task("2026-12-09", 4, "p1, later"),
+            task("2026-12-01", 4, "p1, overdue, second alphabetically"),
+            task("2026-12-01", 4, "p1, overdue"),
+            task("2026-12-03", 3, "p2, today"),
+            task("", 2, "p3, no date"),
+        ];
+        tasks.sort_by(by_priority);
+        assert_eq!(
+            contents(&tasks),
+            [
+                "p1, overdue",
+                "p1, overdue, second alphabetically",
+                "p1, later",
+                "p1, no date",
+                "p2, today",
+                "p3, no date",
+                "p4, soon",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_calendar_sorts_by_day_then_the_days_own_then_by_time() {
+        let mut tasks = vec![
+            task("2026-12-04T09:00:00", 1, "tomorrow at nine, p4"),
+            task("2026-12-04T09:00:00", 4, "tomorrow at nine, p1"),
+            task("2026-12-04T08:00:00", 1, "tomorrow at eight"),
+            task("2026-12-04", 1, "tomorrow, p4"),
+            task("2026-12-04", 4, "tomorrow, p1"),
+            task("2026-12-03T23:00:00", 1, "tonight"),
+            task("2026-12-01", 1, "overdue"),
+        ];
+        tasks.sort_by(by_time);
+        assert_eq!(
+            contents(&tasks),
+            [
+                "overdue",
+                "tonight",
+                "tomorrow, p1",
+                "tomorrow, p4",
+                "tomorrow at eight",
+                "tomorrow at nine, p1",
+                "tomorrow at nine, p4",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_matrix_and_the_calendar_list_the_whole_page() {
+        assert_eq!(PAGE, MAX_PAGE.to_string());
+        let tasks: Vec<Task> =
+            (0..200).map(|i| task("2026-12-02", 1, &format!("t{i:03}"))).collect();
+        let shown = view(tasks, date(2026, 12, 3), MAX_PAGE, by_priority);
+        assert_eq!((shown.count, shown.overdue, shown.tasks.len()), (200, 200, 200));
+    }
+
+    // ── priority ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_level_is_one_to_four_or_p1_to_p4_in_either_case() {
+        for (text, level) in [
+            ("1", 1),
+            ("2", 2),
+            ("3", 3),
+            ("4", 4),
+            ("p1", 1),
+            ("p2", 2),
+            ("p3", 3),
+            ("p4", 4),
+            ("P1", 1),
+            ("P4", 4),
+            (" p2 ", 2),
+        ] {
+            assert_eq!(priority_level(text), Some(level), "{text}");
+        }
+        for text in [
+            "", "0", "5", "p0", "p5", "p", "pp1", "1p", "01", "+1", "-1", "p 1", "1 2", "p1 p2",
+            "high", "urgent", "１", "p１", "q1", "1.0",
+        ] {
+            assert_eq!(priority_level(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn p1_is_sent_as_the_apis_four_and_nothing_else_is_sent() {
+        for (level, sent) in [(1, 4), (2, 3), (3, 2), (4, 1)] {
+            assert_eq!(priority_body(level), serde_json::json!({ "priority": sent }), "p{level}");
+            assert_eq!(api_priority(level), sent, "p{level}");
+        }
     }
 
     // ── due soon ─────────────────────────────────────────────────────────────
@@ -2517,7 +2978,8 @@ mod tests {
 
     #[test]
     fn a_kept_answer_reads_back_and_an_older_one_takes_defaults() {
-        let shown = view(vec![task("2026-12-03", 4, "file the return")], date(2026, 12, 3), 20);
+        let shown =
+            view(vec![task("2026-12-03", 4, "file the return")], date(2026, 12, 3), 20, by_day);
         let text = serde_json::to_string(&shown).expect("a plain struct");
         let back: Status = serde_json::from_str(&text).expect("what was printed reads back");
         assert_eq!((back.count, back.tasks.len(), back.stale), (1, 1, false));

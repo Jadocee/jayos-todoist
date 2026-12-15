@@ -97,6 +97,12 @@ check "projects answers that nothing is configured, with no projects" \
 ST=$(run due-soon 10)
 check "due-soon answers as status does" \
     '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run matrix)
+check "and so does matrix" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run calendar 42)
+check "and calendar" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 check "and with no token, nothing is kept: no cache is made" "none" \
     "$(if [[ -e "$WORK/home/.cache" ]]; then echo made; else echo none; fi)"
 ST=$(run complete 6X7rM8997g3RQmvh)
@@ -111,6 +117,15 @@ check "and reopen" '1|false|no token configured' \
 ST=$(run postpone 6X7rM8997g3RQmvh tomorrow)
 check "and postpone" '1|false|no token configured' \
     "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+# No token is said before the id and the level are read, as postpone's is,
+# so a caller with neither set up is told the one thing that is wrong first.
+for args in "priority 6X7rM8997g3RQmvh p1" "priority 6X7rM8997g3RQmvh" "priority ../x p9"; do
+    # Split on purpose: each is a verb and its words, as a caller sends them.
+    # shellcheck disable=SC2086
+    ST=$(run $args)
+    check "and $args" '1|false|no token configured' \
+        "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+done
 
 # The settings key, in each shape that means "not configured": a null, a
 # false, an empty string, spaces, and a zero, which the Python read as falsy.
@@ -142,7 +157,7 @@ check "an unknown verb exits 2, the status for a command that ran nothing" 2 "$S
 check "with an envelope on stdout that says which" "false|unknown command: frobnicate" \
     "$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
 check "and the verbs it has on stderr" "1" \
-    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone, due-soon' "$WORK/err")"
+    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone, due-soon, matrix, calendar, priority$' "$WORK/err")"
 
 echo
 echo "stdout is only ever the answer"
@@ -151,7 +166,8 @@ echo "stdout is only ever the answer"
 # draws nothing.
 printf '{}\n' > "$SETTINGS"
 for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects" \
-    "reopen 1" "postpone 1 tomorrow" "postpone 1" "due-soon" "due-soon 15"; do
+    "reopen 1" "postpone 1 tomorrow" "postpone 1" "due-soon" "due-soon 15" "matrix" "matrix 3" "calendar" \
+    "calendar 10" "priority 1 p1" "priority 1" "priority"; do
     # shellcheck disable=SC2086
     run $args >/dev/null
     check "$args prints exactly one JSON document" "1" "$(jq -s 'length' "$WORK/out" 2>/dev/null || echo none)"

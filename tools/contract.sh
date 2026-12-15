@@ -13,13 +13,14 @@
 # written by hand beside the code would be a second description of it, and
 # the two would drift. verbs.txt from the dispatch in main(); status-keys.txt
 # and task-keys.txt from the fields of the two structs `status` prints, which
-# `upcoming`, `project` and `due-soon` print too, and whose task every verb
-# that lists tasks prints; projects-keys.txt and project-keys.txt from the two structs
-# `projects` prints; reply-keys.txt from the envelope src/support/emit.rs
-# prints for the verbs that change something; runtime.txt from what the
-# program reads and writes -- the environment's overrides, the token file
-# under the config root, the settings key and the cache directory; and
-# steps.txt from packaging/steps.sh's dispatch.
+# `upcoming`, `project`, `due-soon`, `matrix` and `calendar` print too, and
+# whose task every verb that lists tasks prints; projects-keys.txt and
+# project-keys.txt from the two structs `projects` prints; reply-keys.txt
+# from the envelope src/support/emit.rs prints for the verbs that change
+# something; runtime.txt from what the program reads and writes -- the
+# environment's overrides, the token file under the config root, the
+# settings key and the cache directory; and steps.txt from
+# packaging/steps.sh's dispatch.
 #
 # files.txt is the other kind: a promise, written by hand, of where the
 # package puts things, which JayOS reads to know where the command is.
@@ -79,9 +80,9 @@ fields() { # fields <file> <opening line pattern>
             print s } }'
 }
 
-# The keys of the envelope `complete`, `add`, `reopen` and `postpone` print,
-# from the three functions of emit.rs that print it, in the order they first
-# name each.
+# The keys of the envelope `complete`, `add`, `reopen`, `postpone` and
+# `priority` print, from the three functions of emit.rs that print it, in the
+# order they first name each.
 replies() { # replies <emit.rs>
     code "$1" | awk '/^pub fn (failure|success|success_with)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
         | grep -oE '"[a-z_]+": ' | tr -d '": ' | awk '!seen[$0]++'
