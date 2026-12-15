@@ -13,8 +13,8 @@
 # written by hand beside the code would be a second description of it, and
 # the two would drift. verbs.txt from the dispatch in main(); status-keys.txt
 # and task-keys.txt from the fields of the two structs `status` prints, which
-# `upcoming`, `project`, `due-soon`, `matrix` and `calendar` print too, and
-# whose task every verb that lists tasks prints; projects-keys.txt and
+# `upcoming`, `project`, `due-soon`, `matrix`, `calendar` and `review` print
+# too, and whose task every verb that lists tasks prints; projects-keys.txt and
 # project-keys.txt from the two structs `projects` prints; reply-keys.txt
 # from the envelope src/support/emit.rs prints for the verbs that change
 # something; runtime.txt from what the program reads and writes -- the
@@ -80,11 +80,11 @@ fields() { # fields <file> <opening line pattern>
             print s } }'
 }
 
-# The keys of the envelope `complete`, `add`, `reopen`, `postpone` and
-# `priority` print, from the three functions of emit.rs that print it, in the
-# order they first name each.
+# The keys of the envelope `complete`, `add`, `reopen`, `postpone`,
+# `priority`, `subtask` and `delete` print, from the four functions of
+# emit.rs that print it, in the order they first name each.
 replies() { # replies <emit.rs>
-    code "$1" | awk '/^pub fn (failure|success|success_with)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
+    code "$1" | awk '/^pub fn (failure|success|success_with|success_with_id)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
         | grep -oE '"[a-z_]+": ' | tr -d '": ' | awk '!seen[$0]++'
 }
 
@@ -137,8 +137,8 @@ generate() { # generate <dir>
     { header "The keys of each project in \`jayos-todoist projects\`'s list, in the order it prints them." \
           "the fields of Project in src/bin/jayos-todoist.rs"
       printf '%s\n' "$project"; } > "$dir/project-keys.txt"
-    { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say." \
-          "success, success_with and failure in src/support/emit.rs"
+    { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say, id where it is true and the verb made a task." \
+          "success, success_with, success_with_id and failure in src/support/emit.rs"
       printf '%s\n' "$replies"; } > "$dir/reply-keys.txt"
     { header "What jayos-todoist reads and writes, one a line as <kind> <what>: env, an override it honours; reads, a file, or a key of one; writes, a directory of its own." \
           "src/bin/jayos-todoist.rs"

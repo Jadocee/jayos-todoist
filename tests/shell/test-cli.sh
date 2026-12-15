@@ -23,7 +23,9 @@
 #
 # Every case runs with a home, a config root and a settings file of its own,
 # so the machine's token is never read, and with no token there is nothing to
-# send: no case here reaches the network.
+# send: no case here reaches the network. The one section that gives a token
+# gives JAYOS_TODOIST_API a value the program refuses too, so that a request
+# it did make would be sent nowhere.
 
 set -uo pipefail
 
@@ -67,9 +69,10 @@ check() { # check <what> <expected> <actual>
 # point the settings read at the real ones.
 mkdir -p "$WORK/home" "$WORK/config/quickshell" "$WORK/runtime"
 SETTINGS="$WORK/config/quickshell/settings.json"
+EXTRA=()
 run() { # run <args...>: stdout to $WORK/out, stderr to $WORK/err, the status echoed
     env -i PATH="$PATH" HOME="$WORK/home" XDG_CONFIG_HOME="$WORK/config" \
-        XDG_RUNTIME_DIR="$WORK/runtime" QS_SETTINGS="$SETTINGS" \
+        XDG_RUNTIME_DIR="$WORK/runtime" QS_SETTINGS="$SETTINGS" ${EXTRA[@]+"${EXTRA[@]}"} \
         "$BIN" "$@" >"$WORK/out" 2>"$WORK/err"
     echo $?
 }
@@ -103,6 +106,9 @@ check "and so does matrix" \
 ST=$(run calendar 42)
 check "and calendar" \
     '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
+ST=$(run review)
+check "and review" \
+    '0|{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}' "$ST|$(cat "$WORK/out")"
 check "and with no token, nothing is kept: no cache is made" "none" \
     "$(if [[ -e "$WORK/home/.cache" ]]; then echo made; else echo none; fi)"
 ST=$(run complete 6X7rM8997g3RQmvh)
@@ -121,6 +127,14 @@ check "and postpone" '1|false|no token configured' \
 # so a caller with neither set up is told the one thing that is wrong first.
 for args in "priority 6X7rM8997g3RQmvh p1" "priority 6X7rM8997g3RQmvh" "priority ../x p9"; do
     # Split on purpose: each is a verb and its words, as a caller sends them.
+    # shellcheck disable=SC2086
+    ST=$(run $args)
+    check "and $args" '1|false|no token configured' \
+        "$ST|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
+done
+# And for subtask and delete, before the id, the text and the day.
+for args in "subtask t1 --due tomorrow Write it" "subtask" "subtask ../x" "subtask t1" \
+    "subtask t1 --due someday Write it" "delete t1" "delete" "delete ../x" "postpone t1 none"; do
     # shellcheck disable=SC2086
     ST=$(run $args)
     check "and $args" '1|false|no token configured' \
@@ -157,7 +171,60 @@ check "an unknown verb exits 2, the status for a command that ran nothing" 2 "$S
 check "with an envelope on stdout that says which" "false|unknown command: frobnicate" \
     "$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")"
 check "and the verbs it has on stderr" "1" \
-    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone, due-soon, matrix, calendar, priority$' "$WORK/err")"
+    "$(grep -c 'expected one of: status, complete, check, add, search, upcoming, project, projects, reopen, postpone, due-soon, matrix, calendar, priority, review, subtask, delete$' "$WORK/err")"
+
+echo
+echo "with a token: each refusal before any request"
+# A token, and JAYOS_TODOIST_API set to a value the program refuses: the
+# program says so on stderr as it makes its client, which it does only once
+# the words are read, so a refusal with that line absent is one made before
+# any request, and a request it did make would be sent nowhere. The two last
+# cases are the control: words that pass reach the client, and say so.
+install -m600 /dev/null "$WORK/config/quickshell/todoist-token"
+printf 'cli-token-5e2d\n' > "$WORK/config/quickshell/todoist-token"
+EXTRA=(JAYOS_TODOIST_API=https://refused.invalid/api/v1 TZ=UTC)
+refused() { # refused <message> <args...>
+    local want=$1 st
+    shift
+    st=$(run "$@")
+    check "$*: refused, saying so, before any request" "1|false|$want|0" \
+        "$st|$(jq -r '.ok' "$WORK/out")|$(jq -r '.error' "$WORK/out")|$(grep -c 'nothing is sent' "$WORK/err")"
+}
+SUB_ID="subtask needs a task id"
+SUB_TEXT="subtask needs some text"
+SUB_DUE="subtask's --due takes today, tomorrow, next week, or a date from today on, YYYY-MM-DD"
+refused "$SUB_ID" subtask
+refused "$SUB_ID" subtask ../x Write it
+refused "$SUB_ID" subtask "6X7?x=1" Write it
+refused "$SUB_ID" subtask --due tomorrow
+refused "$SUB_TEXT" subtask t1
+refused "$SUB_TEXT" subtask t1 "  "
+refused "$SUB_TEXT" subtask t1 --due tomorrow
+# No text and a day no date reads: the text is said first, the order the
+# refusals are listed in.
+refused "$SUB_TEXT" subtask t1 --due someday
+refused "$SUB_DUE" subtask t1 --due someday Write it
+refused "$SUB_DUE" subtask t1 --due none Write it
+refused "$SUB_DUE" subtask t1 --due 2000-01-01 Write it
+refused "$SUB_DUE" subtask t1 --due next month Write it
+refused "$SUB_DUE" subtask t1 Write it --due
+refused "$SUB_DUE" subtask t1 --due today --due tomorrow Write it
+refused "delete needs a task id" delete
+refused "delete needs a task id" delete ../projects
+refused "delete needs a task id" delete "6X7/close"
+POSTPONE="postpone takes tomorrow, next week, none, or a date from today on, YYYY-MM-DD"
+refused "$POSTPONE" postpone t1 "no date"
+refused "$POSTPONE" postpone t1 clear
+refused "$POSTPONE" postpone t1 someday
+ST=$(run delete t1)
+check "delete t1 passes the refusals, reaches the client, and sends nothing" \
+    "1|could not delete the task: unreachable|1" \
+    "$ST|$(jq -r '.error' "$WORK/out")|$(grep -c 'nothing is sent' "$WORK/err")"
+ST=$(run subtask t1 --due today Write it)
+check "and so does subtask t1 --due today Write it" "1|could not add the subtask: unreachable|1" \
+    "$ST|$(jq -r '.error' "$WORK/out")|$(grep -c 'nothing is sent' "$WORK/err")"
+EXTRA=()
+rm -f "$WORK/config/quickshell/todoist-token"
 
 echo
 echo "stdout is only ever the answer"
@@ -166,8 +233,9 @@ echo "stdout is only ever the answer"
 # draws nothing.
 printf '{}\n' > "$SETTINGS"
 for args in "status" "search milk" "complete 1" "add milk" "upcoming" "upcoming 3" "project 1" "project" "projects" \
-    "reopen 1" "postpone 1 tomorrow" "postpone 1" "due-soon" "due-soon 15" "matrix" "matrix 3" "calendar" \
-    "calendar 10" "priority 1 p1" "priority 1" "priority"; do
+    "reopen 1" "postpone 1 tomorrow" "postpone 1" "postpone 1 none" "due-soon" "due-soon 15" "matrix" "matrix 3" \
+    "calendar" "calendar 10" "priority 1 p1" "priority 1" "priority" "review" "subtask 1 x" "subtask" \
+    "delete 1" "delete"; do
     # shellcheck disable=SC2086
     run $args >/dev/null
     check "$args prints exactly one JSON document" "1" "$(jq -s 'length' "$WORK/out" 2>/dev/null || echo none)"

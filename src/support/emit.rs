@@ -79,6 +79,15 @@ pub fn success_with(message: impl std::fmt::Display) -> ExitCode {
     json(&serde_json::json!({ "ok": true, "message": message.to_string() }))
 }
 
+/// Print a success envelope carrying the id of what the action made.
+///
+/// For an action whose caller may have to undo it: the id is what a later
+/// call names to take the thing away again, and a caller told only `ok`
+/// would have to search for what it had just made.
+pub fn success_with_id(id: impl std::fmt::Display) -> ExitCode {
+    json(&serde_json::json!({ "ok": true, "id": id.to_string() }))
+}
+
 /// Report an unrecognised subcommand consistently.
 ///
 /// Named verbs rather than a generic "usage": these are called from QML with a

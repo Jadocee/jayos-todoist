@@ -9,7 +9,7 @@
 //!     jayos-todoist project <id>        one project's tasks, as status prints
 //!     jayos-todoist projects            the account's projects
 //!     jayos-todoist reopen <task-id>    open a closed task again
-//!     jayos-todoist postpone <task-id> <tomorrow | next week | YYYY-MM-DD>
+//!     jayos-todoist postpone <task-id> <tomorrow | next week | none | YYYY-MM-DD>
 //!     jayos-todoist due-soon [minutes]  timed tasks due in the next minutes,
 //!                                       each named once, for reminders
 //!     jayos-todoist add --project=<id> <text...>   into a project, where the
@@ -19,6 +19,12 @@
 //!     jayos-todoist calendar [days]     the overdue, today's and the days
 //!                                       ahead's, as status prints
 //!     jayos-todoist priority <task-id> <1-4 | p1-p4>   p1 the highest
+//!     jayos-todoist review              every open task, up to 1000, as
+//!                                       status prints
+//!     jayos-todoist subtask <parent-id> [--due <when>] <text...>
+//!                                       one task under another, its id said
+//!     jayos-todoist delete <task-id>    delete a task and its subtasks, for
+//!                                       good
 //!
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
@@ -46,12 +52,12 @@
 //! WHAT THE CALLERS READ
 //!
 //! JayOS's top bar, Todoist popup and page, launcher and reminders run this
-//! command, and its matrix and calendar from 1.1.0, and read what contract/
-//! lists and nothing else: the verbs, the keys of each document and of each
-//! task and project in it, and the envelope `complete`, `add`, `reopen`,
-//! `postpone` and `priority` print, which the popup reads to say a change
-//! that did not happen. contract/README.md says which file holds which, and
-//! tools/contract.sh makes them from this code.
+//! command, and its matrix, calendar and review from 1.1.0, and read what
+//! contract/ lists and nothing else: the verbs, the keys of each document and
+//! of each task and project in it, and the envelope `complete`, `add`,
+//! `reopen`, `postpone`, `priority`, `subtask` and `delete` print, which the
+//! popup reads to say a change that did not happen. contract/README.md says
+//! which file holds which, and tools/contract.sh makes them from this code.
 //!
 //! The last good answer of each view is kept, 0600, under
 //! `$XDG_CACHE_HOME/jayos-todoist`, and printed marked `stale` when Todoist
@@ -62,7 +68,8 @@
 //! port: the QML polls it on a timer and reads `error` out of the document, and
 //! a non-zero exit would tell it nothing it does not already have.
 
-use jayos_todoist::support::{cli::Args, emit, paths};
+use jayos_todoist::support::cli::{self, Args};
+use jayos_todoist::support::{emit, paths};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -120,6 +127,16 @@ const PAGE: &str = "200";
 /// missing from a quadrant or a day, where `status` and `upcoming` only
 /// scroll. PAGE, as a number; a unit test holds the two to each other.
 const MAX_PAGE: usize = 200;
+
+/// How many tasks `review` holds and lists: five pages of MAX_PAGE.
+///
+/// The review looks across the whole account for what was never sorted and
+/// what is there twice, so it asks for every open task, page after page. A
+/// bound, because an account's tasks are the person's to make and a
+/// cursor followed without one could hold the popup for as many pages as
+/// Todoist will give; a thousand is more open tasks than a review can be
+/// walked through, and a list of exactly this many may have been cut.
+const MAX_REVIEW: usize = 1000;
 
 /// The longest window `upcoming` and `matrix` look ahead, in days: four
 /// weeks.
@@ -380,6 +397,29 @@ impl Api {
             }
         })
     }
+
+    /// DELETE a path, with nothing sent and nothing read back.
+    ///
+    /// Todoist answers a delete with 204 and no body (its reference's
+    /// *Delete Task*), so the status is the whole answer: below 400 is done,
+    /// as for every request here. No body is read. `post_empty` reads and
+    /// parses one only to fail where the Python's shared reader failed, and
+    /// the Python never deleted, while a body Todoist did send would say
+    /// nothing the status had not.
+    fn delete(&self, path: &str, tok: &Token) -> Result<(), ReqError> {
+        let url = self.url(path)?;
+        with_retry(|remaining| {
+            self.agent
+                .delete(&url)
+                .header("Authorization", tok.header())
+                .header("User-Agent", USER_AGENT)
+                .config()
+                .timeout_global(Some(remaining))
+                .build()
+                .call()
+        })
+        .map(|_| ())
+    }
 }
 
 /// Send a request, and once more after a 429 where the wait fits.
@@ -503,10 +543,10 @@ fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
 /// keeping: nothing iterates a task object today, but a diff against the
 /// Python's output is how this port is checked.
 ///
-/// The five keys the Python printed come first, as they were; the four after
-/// them were added since, and a reader that knows only the five reads the
-/// same five it always did. Read back from the cache, a key missing from an
-/// older file is its default.
+/// The five keys the Python printed come first, as they were; the six after
+/// them were added since, each after the last, and a reader that knows only
+/// the five reads the same five it always did. Read back from the cache, a
+/// key missing from an older file is its default.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Task {
@@ -529,6 +569,14 @@ struct Task {
     /// and `postpone` refuses one.
     recurring: bool,
     project_id: String,
+    /// The task this one is a subtask of, and empty for one at the top.
+    /// What a split into subtasks made is told apart by it, and so is a step
+    /// of a task from a second copy of that task.
+    parent_id: String,
+    /// The day the task was made, `YYYY-MM-DD` on this machine's clock, as
+    /// `day` is, and empty where Todoist gives none. A task's age is what
+    /// tells one never sorted from one made this morning.
+    added: String,
 }
 
 /// Tasks due today or overdue.
@@ -624,6 +672,13 @@ fn normalise(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
                 time,
                 recurring: due.and_then(|d| d.get("is_recurring")) == Some(&Value::Bool(true)),
                 project_id: text_of(t.get("project_id")),
+                // Null for a task at the top, which text_of makes empty.
+                parent_id: text_of(t.get("parent_id")),
+                // An instant in UTC, `2026-12-03T22:30:00.000000Z`, which
+                // falls on the day the clock here says, as a fixed due time
+                // does: a task made at half past eight one morning in Sydney
+                // was made that day, not the evening before.
+                added: day_and_time(&text_of(t.get("added_at")), offset).0,
             }
         })
         .collect()
@@ -870,9 +925,9 @@ fn due_sort_key(task: &Task) -> String {
 /// What TopBar.qml and TodoistPopup.qml parse. Field order as the Python
 /// printed it.
 ///
-/// `upcoming`, `project`, `due-soon`, `matrix` and `calendar` print the same
-/// object, so that the popup reads each of its views one way, the reminders
-/// theirs, and the matrix and the calendar theirs.
+/// `upcoming`, `project`, `due-soon`, `matrix`, `calendar` and `review` print
+/// the same object, so that the popup reads each of its views one way, the
+/// reminders theirs, and the matrix, the calendar and the review theirs.
 ///
 /// The two keys after `error` were added since, and say whether the tasks
 /// are the last good answer rather than this one. A stale answer keeps
@@ -916,7 +971,8 @@ fn status_error(error: &ReqError) -> String {
 /// much is due, and truncating the list must not quietly change the number
 /// next to the icon. Where `max` is MAX_PAGE, as `matrix`'s and
 /// `calendar`'s is, nothing a page holds is cut, and the count is the
-/// number listed.
+/// number listed; so too where it is MAX_REVIEW, which `review`'s fetch
+/// holds no more than.
 fn view(mut tasks: Vec<Task>, today: Date, max: usize, order: Order) -> Status {
     tasks.sort_by(order);
     let count = tasks.len();
@@ -1113,6 +1169,58 @@ fn fetch_calendar_with(
 fn in_calendar(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
     let end = window_end(today, days);
     tasks.into_iter().filter(|t| falls_before(t, end)).collect()
+}
+
+// ── review ───────────────────────────────────────────────────────────────────
+
+/// Every open task in every project, for a review of the whole account: the
+/// overdue, the tasks never sorted, the ones too big to do in one go, and
+/// those there twice. Which is which is the shell's to say: this lists.
+///
+/// Up to MAX_REVIEW, sorted as `matrix` sorts, by priority, then day, the
+/// undated last, so that the shell finds a duplicate's twin and a big task's
+/// steps in one ordered list; `count` is the number listed. Kept as
+/// `review.json` and served stale as the other views are.
+fn cmd_review(clock: Clock) -> ExitCode {
+    print_view(MAX_REVIEW, by_priority, clock, "review.json", |api, tok| {
+        fetch_review_with(clock.offset, |path, params| api.get(path, tok, params))
+    })
+}
+
+/// The account's open tasks, a page of 200 at a time through `get`, each
+/// next page asked with the `next_cursor` the last one gave, until one
+/// gives none or MAX_REVIEW are held: five pages at most, whatever a page
+/// holds, so that pages that came back short or empty with a cursor each
+/// time still end.
+///
+/// A page that fails fails the whole: the review looks for what is there
+/// twice, and half the account would find a task's twin missing and call
+/// it unique. The views' last good answer is served in its place.
+fn fetch_review_with(
+    offset: UtcOffset,
+    mut get: impl FnMut(&str, &[(&str, &str)]) -> Result<Value, ReqError>,
+) -> Result<Vec<Task>, ReqError> {
+    let mut tasks = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..MAX_REVIEW / MAX_PAGE {
+        // The same parameters on every page, the cursor beside them: the
+        // reference's *Get Tasks* says a cursor is used with the parameters
+        // of the request that gave it.
+        let mut params = vec![("limit", PAGE)];
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.as_str()));
+        }
+        let data = get("/tasks", &params)?;
+        tasks.extend(normalise(task_array(&data, &["results"]), offset));
+        cursor = text_of(data.get("next_cursor"));
+        if cursor.is_empty() || tasks.len() >= MAX_REVIEW {
+            break;
+        }
+    }
+    // A page longer than asked for is not Todoist's, but the bound is the
+    // list's and not the requests', so that `count` is the number listed.
+    tasks.truncate(MAX_REVIEW);
+    Ok(tasks)
 }
 
 // ── projects ─────────────────────────────────────────────────────────────────
@@ -1598,11 +1706,14 @@ fn cmd_reopen(task_id: Option<&str>) -> ExitCode {
 
 // ── postpone ─────────────────────────────────────────────────────────────────
 
-/// Move a task to another day: tomorrow, next week, or a date.
+/// Move a task to another day: tomorrow, next week, or a date; or to no day,
+/// with `none`.
 ///
 /// The task is read first, since how its date is written depends on what it
 /// is. A task due on a day is given the new day, and one due at a floating
-/// time the new day at the same time. Two are refused, with the reason:
+/// time the new day at the same time. `none` takes the date away, and a
+/// task that has none already is told so with nothing sent. Two are
+/// refused a new day, with the reason:
 ///
 ///   A repeating task's date is its rule. Todoist's reference says that a
 ///   date set from a date "does not allow you to create recurring due dates",
@@ -1612,7 +1723,10 @@ fn cmd_reopen(task_id: Option<&str>) -> ExitCode {
 ///   A time fixed to a zone is an instant in UTC, and moving it a day here
 ///   would be arithmetic in a zone this program does not know.
 ///
-/// Both are left to Todoist, where the person can see what changes.
+/// Both are left to Todoist, where the person can see what changes. Of the
+/// two, only the repeating task is refused `none` as well: its date is its
+/// rule, and taking it away would end the repetition, where a time fixed to
+/// a zone is taken away with no arithmetic at all.
 fn cmd_postpone(task_id: Option<&str>, when: &str, clock: Clock) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
@@ -1621,9 +1735,9 @@ fn cmd_postpone(task_id: Option<&str>, when: &str, clock: Clock) -> ExitCode {
     if !task_id_ok(task_id) {
         return emit::failure("postpone needs a task id");
     }
-    let Some(target) = postpone_date(when, clock.today) else {
+    let Some(target) = postpone_target(when, clock.today) else {
         return emit::failure(
-            "postpone takes tomorrow, next week, or a date from today on, YYYY-MM-DD",
+            "postpone takes tomorrow, next week, none, or a date from today on, YYYY-MM-DD",
         );
     };
 
@@ -1635,7 +1749,18 @@ fn cmd_postpone(task_id: Option<&str>, when: &str, clock: Clock) -> ExitCode {
             return emit::failure(format!("could not read the task: {}", status_error(&error)))
         }
     };
-    let body = match postpone_body(&task, target) {
+    let body = match target {
+        Postponed::To(day) => postpone_body(&task, day),
+        Postponed::NoDate => match clear_body(&task) {
+            Ok(Some(body)) => Ok(body),
+            // Read first all the same, as for a day: whether there is a
+            // date to take away is Todoist's to say, and the answer to a
+            // task with none is that nothing had to change.
+            Ok(None) => return emit::success_with("it has no date"),
+            Err(why) => Err(why),
+        },
+    };
+    let body = match body {
         Ok(body) => body,
         Err(why) => return emit::failure(why),
     };
@@ -1665,6 +1790,28 @@ fn postpone_date(when: &str, today: Date) -> Option<Date> {
     }
 }
 
+/// What `postpone` is asked to give a task: a day, or no date at all.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Postponed {
+    To(Date),
+    NoDate,
+}
+
+/// What `when` asks of `postpone`: `none`, in any case, for no date, or the
+/// day `postpone_date` reads. Only the one word clears a date, so that a
+/// slip of the keyboard is refused rather than read as a date taken away,
+/// and `subtask`'s `--due`, which reads `postpone_date`, never takes it: a
+/// subtask with no `--due` already has no date.
+fn postpone_target(when: &str, today: Date) -> Option<Postponed> {
+    if when.trim().eq_ignore_ascii_case("none") {
+        return Some(Postponed::NoDate);
+    }
+    postpone_date(when, today).map(Postponed::To)
+}
+
+/// Why a repeating task is refused by `postpone`, a day or `none` alike.
+const REPEATING: &str = "a repeating task's date is its rule, so it is postponed in Todoist";
+
 /// The body that gives `task` the day `target`, or why it will not be given
 /// one here.
 fn postpone_body(task: &Value, target: Date) -> Result<Value, &'static str> {
@@ -1674,7 +1821,7 @@ fn postpone_body(task: &Value, target: Date) -> Result<Value, &'static str> {
         _ => return Ok(serde_json::json!({ "due_date": date_text(target) })),
     };
     if due.get("is_recurring") == Some(&Value::Bool(true)) {
-        return Err("a repeating task's date is its rule, so it is postponed in Todoist");
+        return Err(REPEATING);
     }
     let date = text_of(due.get("date"));
     if date.ends_with('Z') {
@@ -1690,6 +1837,25 @@ fn postpone_body(task: &Value, target: Date) -> Result<Value, &'static str> {
         })),
         None => Ok(serde_json::json!({ "due_date": date_text(target) })),
     }
+}
+
+/// The body that takes `task`'s date away: `None` where it has none to
+/// take, and why not where it repeats.
+///
+/// `no date` as a `due_string`, read in English, is what Todoist's own date
+/// field takes to remove a date (its help, *Introduction to dates and
+/// time*), and an update's `due_string` is read as words typed there are.
+/// The API reference says no more of removing one than that a due field
+/// left out is kept, which is why no shorter body takes it away.
+fn clear_body(task: &Value) -> Result<Option<Value>, &'static str> {
+    let due = match task.get("due") {
+        Some(due @ Value::Object(_)) => due,
+        _ => return Ok(None),
+    };
+    if due.get("is_recurring") == Some(&Value::Bool(true)) {
+        return Err(REPEATING);
+    }
+    Ok(Some(serde_json::json!({ "due_string": "no date", "due_lang": "en" })))
 }
 
 // ── priority ─────────────────────────────────────────────────────────────────
@@ -1738,6 +1904,183 @@ fn priority_level(text: &str) -> Option<i64> {
 /// else.
 fn priority_body(level: i64) -> Value {
     serde_json::json!({ "priority": api_priority(level) })
+}
+
+// ── subtask ──────────────────────────────────────────────────────────────────
+
+/// What `subtask` was given: the parent's id, its text, and `--due`'s words
+/// where it was given.
+#[derive(Debug, Default, PartialEq)]
+struct Subtask {
+    parent: String,
+    text: String,
+    due: Option<String>,
+}
+
+/// The words after a verb, in the order they were typed: argv with the verb
+/// taken out, the first word that is not a flag, as `Args` takes it.
+fn after_the_verb(mut argv: Vec<String>) -> Vec<String> {
+    if let Some(at) = argv.iter().position(|word| !word.starts_with("--")) {
+        argv.remove(at);
+    }
+    argv
+}
+
+/// `subtask`'s words, read in their order, which `Args` does not keep: it
+/// puts a flag's words with the positionals, and `--due next week Write the
+/// intro` would leave no way to tell the date's words from the text's.
+///
+/// `--due` takes the word after it, or two where they are `next week`, the
+/// one value of postpone's that is two words; `--due=<when>` takes what
+/// follows the `=`. Either may stand anywhere after the verb. A `--due` with
+/// no word after it, or given twice, is a `when` of no words, which no date
+/// reads, so the verb is refused rather than given a date nobody chose. The
+/// first other word is the parent's id, and the rest are the text, joined by
+/// a space, as `postpone`'s are. Another `--` word is dropped, as `Args`
+/// drops a flag no verb reads.
+fn subtask_args(words: &[String]) -> Subtask {
+    let mut rest: Vec<&str> = Vec::new();
+    let mut due: Option<String> = None;
+    let mut words = words.iter().peekable();
+    while let Some(word) = words.next() {
+        let when = if word == "--due" {
+            match words.next() {
+                Some(first)
+                    if first.eq_ignore_ascii_case("next")
+                        && words.peek().is_some_and(|w| w.eq_ignore_ascii_case("week")) =>
+                {
+                    let week = words.next().map(String::as_str).unwrap_or_default();
+                    format!("{first} {week}")
+                }
+                Some(first) => first.clone(),
+                None => String::new(),
+            }
+        } else if let Some(value) = word.strip_prefix("--due=") {
+            value.to_string()
+        } else {
+            if !word.starts_with("--") {
+                rest.push(word);
+            }
+            continue;
+        };
+        due = Some(if due.is_some() { String::new() } else { when });
+    }
+    Subtask {
+        parent: rest.first().map(|id| id.trim().to_string()).unwrap_or_default(),
+        text: rest.get(1..).unwrap_or(&[]).join(" ").trim().to_string(),
+        due,
+    }
+}
+
+/// Why `subtask` refuses a `--due`: the words it takes, `none` not among
+/// them.
+const SUBTASK_DUE: &str =
+    "subtask's --due takes today, tomorrow, next week, or a date from today on, YYYY-MM-DD";
+
+/// The day `--due` names: `today`, or what `postpone` takes but `none`,
+/// which `postpone_date` does not read.
+fn subtask_date(when: &str, today: Date) -> Option<Date> {
+    if when.trim().eq_ignore_ascii_case("today") {
+        return Some(today);
+    }
+    postpone_date(when, today)
+}
+
+/// The task that makes `text` a subtask of `parent`, on `due` where it has
+/// a day. No project: Todoist puts a subtask in its parent's.
+fn subtask_body(parent: &str, text: &str, due: Option<Date>) -> Value {
+    let mut body = serde_json::json!({ "content": text, "parent_id": parent });
+    if let Some(day) = due {
+        body["due_date"] = Value::String(date_text(day));
+    }
+    body
+}
+
+/// Add one task under another: what the review runs for each step of a task
+/// it splits, each on a day of its own or on none.
+///
+/// /tasks, not /tasks/quick as `add` uses: a step's words are written as
+/// typed, since Quick Add would read `p1`, `#Name`, `@label` or a date in
+/// them as fields and take them out of the text. The day is `--due`'s, and
+/// nothing else of the task is set.
+///
+/// The reply names the task made, so that a split can be undone by deleting
+/// what it made. Where Todoist's answer names no id this program could
+/// send back, the task is still made, and `ok` is still true with a message
+/// that says so, as `add` says a task it could not move: a caller that took
+/// a failure for no task and added again would make two.
+fn cmd_subtask(given: &Subtask, clock: Clock) -> ExitCode {
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(&given.parent) {
+        return emit::failure("subtask needs a task id");
+    }
+    if given.text.is_empty() {
+        return emit::failure("subtask needs some text");
+    }
+    let due = match given.due.as_deref().map(|when| subtask_date(when, clock.today)) {
+        None => None,
+        Some(Some(day)) => Some(day),
+        Some(None) => return emit::failure(SUBTASK_DUE),
+    };
+    let api = Api::new();
+    let body = subtask_body(&given.parent, &given.text, due);
+    let made = add_subtask_with(&body, |path, body| {
+        let mut response = api.post(path, &tok, Some(body))?;
+        // The task is made once the status says so, and a body that does
+        // not read is an answer naming no task, not a failure.
+        Ok(read_json(&mut response).unwrap_or(Value::Null))
+    });
+    match made {
+        Ok(Some(id)) => emit::success_with_id(id),
+        Ok(None) => emit::success_with("added: Todoist did not say which task"),
+        Err(error) => emit::failure(format!("could not add the subtask: {}", status_error(&error))),
+    }
+}
+
+/// The one request a subtask makes, through `post`, which hands back the
+/// answer read; and the id of the task it made, where the answer names one
+/// `task_id_ok` takes, since that id is what `delete` will be given.
+fn add_subtask_with(
+    body: &Value,
+    post: impl FnOnce(&str, &Value) -> Result<Value, ReqError>,
+) -> Result<Option<String>, ReqError> {
+    let answer = post("/tasks", body)?;
+    let id = text_of(answer.get("id"));
+    Ok(task_id_ok(&id).then_some(id))
+}
+
+// ── delete ───────────────────────────────────────────────────────────────────
+
+/// Delete a task, for good: what the review runs to take away a duplicate.
+///
+/// Todoist deletes a task's subtasks with it (its reference's *Delete
+/// Task*), and nothing undoes a delete, unlike a close, which `reopen`
+/// undoes. So nothing is asked here and nothing is kept: the shell holds a
+/// removal for a while before it runs this, and that while is the undo.
+fn cmd_delete(task_id: Option<&str>) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("delete needs a task id");
+    }
+    let api = Api::new();
+    match delete_task_with(task_id, |path| api.delete(path, &tok)) {
+        Ok(()) => emit::success(),
+        Err(error) => emit::failure(format!("could not delete the task: {}", status_error(&error))),
+    }
+}
+
+/// The one request a delete makes, through `delete`, so that a test can
+/// count it.
+fn delete_task_with(
+    task_id: &str,
+    delete: impl FnOnce(&str) -> Result<(), ReqError>,
+) -> Result<(), ReqError> {
+    delete(&format!("/tasks/{task_id}"))
 }
 
 // ── add ──────────────────────────────────────────────────────────────────────
@@ -1992,12 +2335,17 @@ fn main() -> ExitCode {
         // Joined as postpone's are, so that a level with a word after it is
         // no level and is refused, rather than set with the word dropped.
         "priority" => cmd_priority(args.positional(0), &after_the_id(&args)),
+        "review" => cmd_review(clock),
+        // From argv as typed, not from `args`: `subtask_args` says why.
+        "subtask" => cmd_subtask(&subtask_args(&after_the_verb(cli::argv_lossy())), clock),
+        "delete" => cmd_delete(args.positional(0)),
         other => emit::unknown_command(
             &args.program,
             other,
             &[
                 "status", "complete", "check", "add", "search", "upcoming", "project", "projects",
-                "reopen", "postpone", "due-soon", "matrix", "calendar", "priority",
+                "reopen", "postpone", "due-soon", "matrix", "calendar", "priority", "review",
+                "subtask", "delete",
             ],
         ),
     }
@@ -2031,6 +2379,16 @@ mod tests {
             (ReqError::Unreachable(x), ReqError::Unreachable(y))
             | (ReqError::BadBody(x), ReqError::BadBody(y)) => x == y,
             _ => false,
+        }
+    }
+
+    /// The same failure again, which `ReqError` does not derive, since
+    /// nothing outside these tests has to make one twice.
+    fn again(failure: &ReqError) -> ReqError {
+        match failure {
+            ReqError::Http(c) => ReqError::Http(*c),
+            ReqError::Unreachable(k) => ReqError::Unreachable(k),
+            ReqError::BadBody(k) => ReqError::BadBody(k),
         }
     }
 
@@ -2295,6 +2653,8 @@ mod tests {
             "url": "https://app.todoist.com/app/task/8485093748",
             "description": "ignored",
             "project_id": "ignored",
+            "parent_id": "8485093700",
+            "added_at": "2026-08-20T23:15:00.000000Z",
         }]);
         let tasks = normalise(task_array(&raw, &["results", "items"]), UtcOffset::UTC);
         assert_eq!(
@@ -2309,6 +2669,8 @@ mod tests {
                 time: String::new(),
                 recurring: false,
                 project_id: "ignored".into(),
+                parent_id: "8485093700".into(),
+                added: "2026-08-20".into(),
             }]
         );
     }
@@ -2454,7 +2816,7 @@ mod tests {
         let text = serde_json::to_string(&Task::default()).expect("a plain struct");
         assert_eq!(
             text,
-            r#"{"id":"","content":"","priority":0,"due":"","url":"","day":"","time":"","recurring":false,"project_id":""}"#
+            r#"{"id":"","content":"","priority":0,"due":"","url":"","day":"","time":"","recurring":false,"project_id":"","parent_id":"","added":""}"#
         );
     }
 
@@ -2554,6 +2916,33 @@ mod tests {
         );
         assert_eq!(tasks[0].project_id, "p1");
         assert_eq!(tasks[3].project_id, "");
+    }
+
+    #[test]
+    fn a_task_says_its_parent_and_the_day_it_was_made_on_the_clock_here() {
+        let raw = serde_json::json!([
+            { "id": "1", "parent_id": "p9", "added_at": "2026-07-03T22:30:00.000000Z" },
+            { "id": "2", "parent_id": Value::Null, "added_at": "2026-07-03T09:00:00Z" },
+            { "id": "3" },
+            { "id": "4", "parent_id": 77, "added_at": "nonsense" },
+            { "id": "5", "added_at": Value::Null },
+        ]);
+        let ahead = normalise(task_array(&raw, &["results"]), offset(10));
+        assert_eq!(
+            ahead.iter().map(|t| t.parent_id.as_str()).collect::<Vec<_>>(),
+            ["p9", "", "", "77", ""]
+        );
+        // Half past ten at night in UTC is the next morning ten hours ahead,
+        // and still that evening five hours behind.
+        assert_eq!(
+            ahead.iter().map(|t| t.added.as_str()).collect::<Vec<_>>(),
+            ["2026-07-04", "2026-07-03", "", "", ""]
+        );
+        let behind = normalise(task_array(&raw, &["results"]), offset(-5));
+        assert_eq!(
+            (behind[0].added.as_str(), behind[1].added.as_str()),
+            ("2026-07-03", "2026-07-03")
+        );
     }
 
     #[test]
@@ -2842,6 +3231,127 @@ mod tests {
         assert_eq!((shown.count, shown.overdue, shown.tasks.len()), (200, 200, 200));
     }
 
+    // ── review ───────────────────────────────────────────────────────────────
+
+    /// A page of `/tasks`: the tasks numbered `ids`, and the cursor it gives.
+    fn page(ids: std::ops::Range<usize>, cursor: Option<&str>) -> Value {
+        let tasks: Vec<Value> = ids
+            .map(|i| serde_json::json!({ "id": format!("r{i}"), "content": format!("task {i}") }))
+            .collect();
+        serde_json::json!({ "results": tasks, "next_cursor": cursor })
+    }
+
+    #[test]
+    fn the_review_asks_for_every_task_a_page_of_200_following_the_cursor() {
+        let pages = [page(0..200, Some("c1")), page(200..400, Some("c2")), page(400..405, None)];
+        let mut asked = Vec::new();
+        let tasks = fetch_review_with(UtcOffset::UTC, |path, params| {
+            asked.push(format!("{path} {params:?}"));
+            Ok(pages[asked.len() - 1].clone())
+        })
+        .expect("an answer");
+        assert_eq!(
+            asked,
+            [
+                r#"/tasks [("limit", "200")]"#,
+                r#"/tasks [("limit", "200"), ("cursor", "c1")]"#,
+                r#"/tasks [("limit", "200"), ("cursor", "c2")]"#,
+            ]
+        );
+        assert_eq!(
+            (tasks.len(), tasks[0].id.as_str(), tasks[404].id.as_str()),
+            (405, "r0", "r404")
+        );
+    }
+
+    #[test]
+    fn the_review_stops_where_no_cursor_is_given() {
+        for last in [
+            serde_json::json!({ "results": [{ "id": "1" }], "next_cursor": Value::Null }),
+            serde_json::json!({ "results": [{ "id": "1" }], "next_cursor": "" }),
+            serde_json::json!({ "results": [{ "id": "1" }] }),
+            serde_json::json!([{ "id": "1" }]),
+        ] {
+            let mut asked = 0;
+            let tasks = fetch_review_with(UtcOffset::UTC, |_, _| {
+                asked += 1;
+                Ok(last.clone())
+            })
+            .expect("an answer");
+            assert_eq!((asked, tasks.len()), (1, 1), "{last}");
+        }
+    }
+
+    #[test]
+    fn the_review_holds_a_thousand_at_most_in_five_pages_at_most() {
+        assert_eq!(MAX_REVIEW, 5 * MAX_PAGE);
+        // A cursor on every page: five pages, and the thousand they hold.
+        let mut asked = 0;
+        let tasks = fetch_review_with(UtcOffset::UTC, |_, _| {
+            asked += 1;
+            Ok(page(asked * 200..(asked + 1) * 200, Some("more")))
+        })
+        .expect("an answer");
+        assert_eq!((asked, tasks.len()), (5, 1000));
+        // Pages that come back empty, a cursor each time, still end.
+        let mut asked = 0;
+        let tasks = fetch_review_with(UtcOffset::UTC, |_, _| {
+            asked += 1;
+            Ok(page(0..0, Some("more")))
+        })
+        .expect("an answer");
+        assert_eq!((asked, tasks.len()), (5, 0));
+        // So do short ones, holding what they gave.
+        let mut asked = 0;
+        let tasks = fetch_review_with(UtcOffset::UTC, |_, _| {
+            asked += 1;
+            Ok(page(0..150, Some("more")))
+        })
+        .expect("an answer");
+        assert_eq!((asked, tasks.len()), (5, 750));
+        // A page longer than asked for is cut to the thousand, and is the last.
+        let mut asked = 0;
+        let tasks = fetch_review_with(UtcOffset::UTC, |_, _| {
+            asked += 1;
+            Ok(page(0..1200, Some("more")))
+        })
+        .expect("an answer");
+        assert_eq!((asked, tasks.len(), tasks[999].id.as_str()), (1, 1000, "r999"));
+    }
+
+    #[test]
+    fn a_review_page_that_fails_fails_the_whole() {
+        for failure in failures() {
+            let mut asked = 0;
+            let got = fetch_review_with(UtcOffset::UTC, |_, _| {
+                asked += 1;
+                if asked == 1 {
+                    Ok(page(0..200, Some("c1")))
+                } else {
+                    Err(again(&failure))
+                }
+            });
+            assert_eq!(asked, 2, "{failure:?}");
+            assert!(got.is_err_and(|e| same_failure(&e, &failure)), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn the_review_lists_every_task_it_holds_by_priority_and_counts_them() {
+        let tasks: Vec<Task> = (0..1000)
+            .map(|i| {
+                let due = if i % 2 == 0 { "2026-12-02" } else { "" };
+                task(due, 1 + (i % 4) as i64, &format!("t{i:04}"))
+            })
+            .collect();
+        let shown = view(tasks, date(2026, 12, 3), MAX_REVIEW, by_priority);
+        assert_eq!((shown.count, shown.tasks.len(), shown.overdue), (1000, 1000, 500));
+        assert_eq!(
+            (shown.tasks[0].priority, shown.tasks[0].content.as_str(), shown.tasks[999].priority),
+            (4, "t0003", 1)
+        );
+    }
+
     // ── priority ─────────────────────────────────────────────────────────────
 
     #[test]
@@ -2874,6 +3384,156 @@ mod tests {
         for (level, sent) in [(1, 4), (2, 3), (3, 2), (4, 1)] {
             assert_eq!(priority_body(level), serde_json::json!({ "priority": sent }), "p{level}");
             assert_eq!(api_priority(level), sent, "p{level}");
+        }
+    }
+
+    // ── subtask and delete ───────────────────────────────────────────────────
+
+    fn words(text: &[&str]) -> Vec<String> {
+        text.iter().map(|w| w.to_string()).collect()
+    }
+
+    fn subtask(parent: &str, text: &str, due: Option<&str>) -> Subtask {
+        Subtask { parent: parent.into(), text: text.into(), due: due.map(Into::into) }
+    }
+
+    #[test]
+    fn subtask_reads_the_id_the_due_and_the_text_in_the_order_typed() {
+        let read = |w: &[&str]| subtask_args(&words(w));
+        assert_eq!(read(&["t1", "Write", "the", "intro"]), subtask("t1", "Write the intro", None));
+        assert_eq!(
+            read(&["t1", "--due", "tomorrow", "Write the intro"]),
+            subtask("t1", "Write the intro", Some("tomorrow"))
+        );
+        // `next week` is two words after `--due`, or one with a space.
+        assert_eq!(
+            read(&["t1", "--due", "next", "week", "Write", "it"]),
+            subtask("t1", "Write it", Some("next week"))
+        );
+        assert_eq!(read(&["t1", "--due", "Next", "WEEK", "x"]).due.as_deref(), Some("Next WEEK"));
+        assert_eq!(read(&["t1", "--due", "next week", "x"]), subtask("t1", "x", Some("next week")));
+        // `next` before anything else is one word, which no date reads.
+        assert_eq!(
+            read(&["t1", "--due", "next", "month", "x"]),
+            subtask("t1", "month x", Some("next"))
+        );
+        assert_eq!(
+            read(&["--due=2026-12-25", "t1", "Write"]),
+            subtask("t1", "Write", Some("2026-12-25"))
+        );
+        assert_eq!(
+            read(&["t1", "Write", "the", "intro", "--due", "today"]),
+            subtask("t1", "Write the intro", Some("today"))
+        );
+        // A `--due` with nothing after it, or given twice, reads as no date.
+        assert_eq!(read(&["t1", "Write", "--due"]), subtask("t1", "Write", Some("")));
+        assert_eq!(read(&["t1", "--due", "today", "--due=tomorrow", "x"]).due.as_deref(), Some(""));
+        assert_eq!(read(&["t1", "--due=today", "--due", "today", "x"]).due.as_deref(), Some(""));
+        // Other flags, and a bare `--`, are dropped as `Args` drops them; the
+        // words Quick Add would read are text.
+        assert_eq!(read(&["t1", "--", "--verbose", "p1", "#Home", "@x"]).text, "p1 #Home @x");
+        assert_eq!(read(&[]), Subtask::default());
+        assert_eq!(read(&["t1"]), subtask("t1", "", None));
+        assert_eq!(read(&["t1", "  ", " "]), subtask("t1", "", None));
+        assert_eq!(read(&[" t1 ", " x "]), subtask("t1", "x", None));
+    }
+
+    #[test]
+    fn the_verb_taken_out_of_argv_is_the_one_args_takes() {
+        for (argv, after) in [
+            (&["subtask", "t1", "x"][..], &["t1", "x"][..]),
+            (&["--due=today", "subtask", "t1"][..], &["--due=today", "t1"][..]),
+            (&["--", "subtask", "subtask"][..], &["--", "subtask"][..]),
+            (&[][..], &[][..]),
+        ] {
+            let parsed =
+                Args::parse("jayos-todoist".into(), argv.iter().map(std::ffi::OsString::from));
+            let taken = argv.iter().find(|w| !w.starts_with("--")).copied();
+            assert_eq!(parsed.command.as_deref(), taken, "{argv:?}");
+            assert_eq!(after_the_verb(words(argv)), words(after), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn a_subtasks_day_is_today_or_what_postpone_takes_but_none() {
+        let today = date(2026, 12, 3);
+        assert_eq!(subtask_date("today", today), Some(today));
+        assert_eq!(subtask_date(" TODAY ", today), Some(today));
+        assert_eq!(subtask_date("tomorrow", today), Some(date(2026, 12, 4)));
+        assert_eq!(subtask_date("next week", today), Some(date(2026, 12, 7)));
+        assert_eq!(subtask_date("2026-12-25", today), Some(date(2026, 12, 25)));
+        assert_eq!(subtask_date("2026-12-03", today), Some(today));
+        for when in ["", "none", "None", "2026-12-02", "someday", "next", "no date", "tonight"] {
+            assert_eq!(subtask_date(when, today), None, "{when}");
+        }
+    }
+
+    #[test]
+    fn a_subtask_is_its_text_as_typed_under_its_parent_with_a_day_only_where_given() {
+        assert_eq!(
+            subtask_body("t1", "p1 #Home write it tomorrow", None),
+            serde_json::json!({ "content": "p1 #Home write it tomorrow", "parent_id": "t1" })
+        );
+        assert_eq!(
+            subtask_body("t1", "x", Some(date(2026, 12, 25))),
+            serde_json::json!({ "content": "x", "parent_id": "t1", "due_date": "2026-12-25" })
+        );
+    }
+
+    #[test]
+    fn a_subtask_is_one_post_to_tasks_and_names_the_task_it_made() {
+        let body = subtask_body("t1", "x", None);
+        let mut asked = Vec::new();
+        let made = add_subtask_with(&body, |path, sent| {
+            asked.push((path.to_string(), sent.clone()));
+            Ok(serde_json::json!({ "id": "n9", "content": "x", "parent_id": "t1" }))
+        });
+        assert_eq!(made.expect("made"), Some("n9".to_string()));
+        assert_eq!(asked, [("/tasks".to_string(), body.clone())]);
+        let numbered =
+            add_subtask_with(&body, |_, _| Ok(serde_json::json!({ "id": 8485093748u64 })));
+        assert_eq!(numbered.expect("made"), Some("8485093748".to_string()));
+        // An answer that names no id `delete` could be given is a task made
+        // that cannot be named, not a failure.
+        for answer in [
+            Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({ "id": "" }),
+            serde_json::json!({ "id": "../x" }),
+            serde_json::json!({ "id": Value::Null }),
+            serde_json::json!("n9"),
+        ] {
+            let made = add_subtask_with(&body, |_, _| Ok(answer.clone()));
+            assert_eq!(made.expect("made"), None, "{answer}");
+        }
+        for failure in failures() {
+            let mut asked = 0;
+            let got = add_subtask_with(&body, |_, _| {
+                asked += 1;
+                Err(again(&failure))
+            });
+            assert_eq!(asked, 1, "{failure:?}");
+            assert!(got.is_err_and(|e| same_failure(&e, &failure)), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_delete_is_one_request_for_the_task_and_a_failure_is_asked_once() {
+        let mut asked = Vec::new();
+        let got = delete_task_with("6X7rM8997g3RQmvh", |path| {
+            asked.push(path.to_string());
+            Ok(())
+        });
+        assert!(got.is_ok());
+        assert_eq!(asked, ["/tasks/6X7rM8997g3RQmvh"]);
+        for failure in failures() {
+            let mut asked = 0;
+            let got = delete_task_with("6X7rM8997g3RQmvh", |_| {
+                asked += 1;
+                Err(again(&failure))
+            });
+            assert_eq!(asked, 1, "{failure:?}");
+            assert!(got.is_err_and(|e| same_failure(&e, &failure)), "{failure:?}");
         }
     }
 
@@ -3059,6 +3719,48 @@ mod tests {
         assert!(postpone_body(&repeating, target).is_err_and(|why| why.contains("repeating")));
         let fixed = serde_json::json!({ "due": { "date": "2026-12-01T22:30:00Z", "timezone": "Europe/Madrid" } });
         assert!(postpone_body(&fixed, target).is_err_and(|why| why.contains("time zone")));
+    }
+
+    #[test]
+    fn none_alone_asks_postpone_for_no_date() {
+        let today = date(2026, 12, 3);
+        for when in ["none", "NONE", " None "] {
+            assert_eq!(postpone_target(when, today), Some(Postponed::NoDate), "{when}");
+        }
+        assert_eq!(postpone_target("tomorrow", today), Some(Postponed::To(date(2026, 12, 4))));
+        assert_eq!(postpone_target("next week", today), Some(Postponed::To(date(2026, 12, 7))));
+        assert_eq!(postpone_target("2026-12-25", today), Some(Postponed::To(date(2026, 12, 25))));
+        for when in ["no date", "clear", "nothing", "none please", "no", "", "2026-12-02", "none."]
+        {
+            assert_eq!(postpone_target(when, today), None, "{when}");
+        }
+        // Not a day, so `subtask`'s `--due`, which reads days, never takes it.
+        assert_eq!(postpone_date("none", today), None);
+    }
+
+    #[test]
+    fn clearing_a_date_takes_it_away_finds_none_or_refuses_a_rule() {
+        let cleared = Ok(Some(serde_json::json!({ "due_string": "no date", "due_lang": "en" })));
+        for due in [
+            serde_json::json!({ "date": "2026-12-01", "is_recurring": false }),
+            serde_json::json!({ "date": "2026-12-01T09:30:00", "is_recurring": false }),
+            // Fixed to a zone, which a new day refuses: taking it away needs
+            // no arithmetic in that zone.
+            serde_json::json!({ "date": "2026-12-01T22:30:00Z", "timezone": "Europe/Madrid" }),
+        ] {
+            assert_eq!(clear_body(&serde_json::json!({ "id": "1", "due": due })), cleared, "{due}");
+        }
+        for task in [
+            serde_json::json!({ "id": "1" }),
+            serde_json::json!({ "id": "1", "due": Value::Null }),
+            serde_json::json!({ "id": "1", "due": "2026-12-01" }),
+        ] {
+            assert_eq!(clear_body(&task), Ok(None), "{task}");
+        }
+        let repeating =
+            serde_json::json!({ "due": { "date": "2026-12-01", "is_recurring": true } });
+        assert_eq!(clear_body(&repeating), Err(REPEATING));
+        assert_eq!(postpone_body(&repeating, date(2026, 12, 4)), Err(REPEATING));
     }
 
     #[test]
