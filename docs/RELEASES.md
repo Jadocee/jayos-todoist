@@ -84,9 +84,32 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/package-release.sh jayos-todoist <version> --apply`.
 
 The first was 1.0.0, made on 2026-12-04: the command as it left JayOS, with
-what was added to it here before any release. JayOS's recipe pins it. A
-recipe that pins none is refused before makepkg clones anything, and JayOS's
-Todoist page then says so where it would offer the install.
+what was added to it here before any release. 1.0.1, made on 2026-12-08,
+fixed two panics, over a `Retry-After` of any size and a time fixed past the
+clock's last day, said when the token file is open to other accounts, and
+moved to ureq 3.6.0 over aws-lc-rs; JayOS's recipe pins it. A recipe that
+pins none is refused before makepkg clones anything, and JayOS's Todoist page
+then says so where it would offer the install.
+
+1.1.0 is a minor release. It adds six verbs, `matrix`, `calendar`,
+`priority`, `review`, `subtask` and `delete` (`docs/TODOIST.md`), a word
+for `postpone`, `none`, which takes a task's date away, two keys to every
+task, `parent_id` and `added`, and one to the envelope, `id`, which
+`subtask` prints. Every verb, key and envelope of 1.0.x is as it was, with
+keys after the ones it had, and one sentence changed: `postpone`'s refusal
+of a word it does not take names `none` among the words it does. Of the
+contract's `.txt` files, `verbs.txt` names the six after `due-soon`,
+`task-keys.txt` the two keys after `project_id`, and `reply-keys.txt` `id`
+after `message`, its header saying when `id` is given. `contract/VERSION`
+stays 1, since no file's schema has moved: each lists what it listed, and
+more. Minor and not major for that reason: a JayOS that pins 1.0.1 runs
+nothing that 1.1.0 answers differently but in that one refusal's words, and
+a reader of the keys it knows finds them where they were. The change in
+JayOS that uses the first three reads `verbs.txt` of the package installed,
+and offers its matrix only where `matrix` and `priority` are named and the
+calendar's tasks only where `calendar` is, so that change and this release
+can land in either order. A `verbs.txt` that names `review` is of a release
+whose `postpone` takes `none` and whose tasks carry the two keys.
 
 ## What has run, and what has only been read
 
