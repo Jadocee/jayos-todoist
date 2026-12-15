@@ -11,3 +11,9 @@ projects
 reopen
 postpone
 due-soon
+matrix
+calendar
+priority
+review
+subtask
+delete
