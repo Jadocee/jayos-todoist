@@ -84,9 +84,23 @@ For each release: raise `VERSION` (and `Cargo.toml` and the checkout recipe's
 `tools/package-release.sh jayos-todoist <version> --apply`.
 
 The first was 1.0.0, made on 2026-12-04: the command as it left JayOS, with
-what was added to it here before any release. JayOS's recipe pins it. A
-recipe that pins none is refused before makepkg clones anything, and JayOS's
-Todoist page then says so where it would offer the install.
+what was added to it here before any release. 1.0.1, made on 2026-12-08,
+fixed two panics, over a `Retry-After` of any size and a time fixed past the
+clock's last day, said when the token file is open to other accounts, and
+moved to ureq 3.6.0 over aws-lc-rs; JayOS's recipe pins it. A recipe that
+pins none is refused before makepkg clones anything, and JayOS's Todoist page
+then says so where it would offer the install.
+
+1.1.0 is a minor release: three verbs added, `matrix`, `calendar` and
+`priority` (`docs/TODOIST.md`), and every verb, key and envelope of 1.0.x as
+it was. Of the contract's `.txt` files only `verbs.txt` changes, naming the
+three after `due-soon`, and `contract/VERSION` stays 1, since no file's
+schema has moved. Minor and not major for that reason: a JayOS that pins
+1.0.1 runs nothing that 1.1.0 answers differently. The change in JayOS that
+uses the three reads `verbs.txt` of the package installed, and offers its
+matrix only where `matrix` and `priority` are named and the calendar's tasks
+only where `calendar` is, so that change and this release can land in either
+order.
 
 ## What has run, and what has only been read
 
