@@ -25,6 +25,23 @@
 //!                                       one task under another, its id said
 //!     jayos-todoist delete <task-id>    delete a task and its subtasks, for
 //!                                       good
+//!     jayos-todoist edit <task-id> [--content <words>] [--description <words>]
+//!                       [--due <words | none>] [--deadline <YYYY-MM-DD | none>]
+//!                       [--labels <a,b | none>] [--priority <1-4 | p1-p4>]
+//!                       [--project <id>] [--section <id | none>] [--stdin]
+//!                                       change a task; --stdin reads the
+//!                                       fields as a JSON object
+//!     jayos-todoist comments <task-id>  a task's comments
+//!     jayos-todoist comment <task-id>   add one, its text on stdin
+//!     jayos-todoist labels              the account's personal labels
+//!     jayos-todoist sections [project]  one project's sections, or all
+//!     jayos-todoist filter <query...>   the tasks a Todoist filter finds, as
+//!                                       status prints
+//!     jayos-todoist schedule <task-id> <YYYY-MM-DDTHH:MM> <minutes>
+//!                                       put a task in a time block
+//!     jayos-todoist unschedule <task-id>   its day kept, its block taken away
+//!     jayos-todoist sync                send the queued changes, and bring
+//!                                       the copy on this machine up to date
 //!
 //! Configured by `todoistToken` in settings.json, or by a token file at
 //! ~/.config/quickshell/todoist-token (which takes precedence).
@@ -62,7 +79,11 @@
 //! The last good answer of each view is kept, 0600, under
 //! `$XDG_CACHE_HOME/jayos-todoist`, and printed marked `stale` when Todoist
 //! cannot be asked; `keep` and `passing` say what is kept and when it is
-//! served. Nothing of the token is in it.
+//! served. Nothing of the token is in it. Beside them, `sync` keeps a copy
+//! of the account, which a view is worked out from offline, marked
+//! `offline`, and the changes made while Todoist could not be reached wait
+//! in a queue, each a Sync command with a UUID, sent in order by the next
+//! change or sync: `commit` and `replay` say how a change is made once.
 //!
 //! `status` exits zero even when it failed. That is not an oversight in the
 //! port: the QML polls it on a timer and reads `error` out of the document, and
@@ -74,6 +95,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
@@ -398,27 +420,23 @@ impl Api {
         })
     }
 
-    /// DELETE a path, with nothing sent and nothing read back.
-    ///
-    /// Todoist answers a delete with 204 and no body (its reference's
-    /// *Delete Task*), so the status is the whole answer: below 400 is done,
-    /// as for every request here. No body is read. `post_empty` reads and
-    /// parses one only to fail where the Python's shared reader failed, and
-    /// the Python never deleted, while a body Todoist did send would say
-    /// nothing the status had not.
-    fn delete(&self, path: &str, tok: &Token) -> Result<(), ReqError> {
+    /// POST a form to a path, and parse what comes back: the Sync API's
+    /// one endpoint, which its reference says takes
+    /// `application/x-www-form-urlencoded`, its `commands` and
+    /// `resource_types` each a field of JSON.
+    fn post_form(&self, path: &str, tok: &Token, form: &[(&str, &str)]) -> Result<Value, ReqError> {
         let url = self.url(path)?;
-        with_retry(|remaining| {
+        let mut response = with_retry(|remaining| {
             self.agent
-                .delete(&url)
+                .post(&url)
                 .header("Authorization", tok.header())
                 .header("User-Agent", USER_AGENT)
                 .config()
                 .timeout_global(Some(remaining))
                 .build()
-                .call()
-        })
-        .map(|_| ())
+                .send_form(form.iter().copied())
+        })?;
+        read_json(&mut response)
     }
 }
 
@@ -526,15 +544,6 @@ fn read_json(response: &mut ureq::http::Response<ureq::Body>) -> Result<Value, R
     })
 }
 
-/// POST a path with no body, discarding whatever comes back.
-///
-/// The body is still read and parsed, because the Python's shared `request()`
-/// did: a close that answered with something unparseable failed there, and
-/// fails here.
-fn post_empty(api: &Api, path: &str, tok: &Token) -> Result<(), ReqError> {
-    read_json(&mut api.post(path, tok, None)?).map(|_| ())
-}
-
 // ── tasks ────────────────────────────────────────────────────────────────────
 
 /// Only the fields the widget renders.
@@ -577,6 +586,27 @@ struct Task {
     /// `day` is, and empty where Todoist gives none. A task's age is what
     /// tells one never sorted from one made this morning.
     added: String,
+    /// The task's description, as written, and empty where it has none.
+    description: String,
+    /// The names of its labels, in Todoist's order.
+    labels: Vec<String>,
+    /// The section it is in, and empty for one in no section.
+    section_id: String,
+    /// The rule of a repeating date, Todoist's `due.string`, `every monday
+    /// 9am`, and empty where the date does not repeat: what an editor shows
+    /// in place of a date that is not one day.
+    recurrence: String,
+    /// How long it takes, in minutes, and 0 for no duration: with a time,
+    /// the block a calendar draws. A duration Todoist keeps in days is that
+    /// many days of minutes.
+    duration: i64,
+    /// The day it must be done by, `YYYY-MM-DD`, and empty for none. A
+    /// deadline is a day and never a time, and never repeats.
+    deadline: String,
+    /// How many comments it has, counted from the copy `sync` keeps, with
+    /// those still queued, and 0 where no copy holds the task's. Todoist's
+    /// own count, `note_count`, is deprecated, and always 0.
+    comment_count: usize,
 }
 
 /// Tasks due today or overdue.
@@ -679,9 +709,59 @@ fn normalise(raw: &[Value], offset: UtcOffset) -> Vec<Task> {
                 // does: a task made at half past eight one morning in Sydney
                 // was made that day, not the evening before.
                 added: day_and_time(&text_of(t.get("added_at")), offset).0,
+                description: text_of(t.get("description")),
+                labels: labels_of(t.get("labels")),
+                section_id: text_of(t.get("section_id")),
+                recurrence: match due {
+                    Some(d) if d.get("is_recurring") == Some(&Value::Bool(true)) => {
+                        text_of(d.get("string"))
+                    }
+                    _ => String::new(),
+                },
+                duration: minutes_of(t.get("duration")),
+                // A day, and nothing else: whatever follows ten characters
+                // is not a deadline's.
+                deadline: t
+                    .get("deadline")
+                    .and_then(|d| d.get("date"))
+                    .and_then(|d| parse_due_date(&text_of(Some(d))))
+                    .map(date_text)
+                    .unwrap_or_default(),
+                comment_count: 0,
             }
         })
         .collect()
+}
+
+/// A task's label names: the strings of its `labels`, and none where it has
+/// no list.
+fn labels_of(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|names| names.iter().map(|n| text_of(Some(n))).filter(|n| !n.is_empty()).collect())
+        .unwrap_or_default()
+}
+
+/// A duration in minutes: Todoist's `{"amount": 15, "unit": "minute"}`, or
+/// `day`, a day of minutes for each. 0 for none, and for an amount or a
+/// unit that is not one, which Todoist's reference says it never sends.
+fn minutes_of(value: Option<&Value>) -> i64 {
+    let Some(duration) = value.filter(|d| d.is_object()) else {
+        return 0;
+    };
+    let amount = match duration.get("amount") {
+        Some(Value::Number(n)) => n.as_i64(),
+        Some(Value::String(s)) => s.trim().parse().ok(),
+        _ => None,
+    };
+    let Some(amount) = amount.filter(|a| *a > 0) else {
+        return 0;
+    };
+    match text_of(duration.get("unit")).as_str() {
+        "minute" => amount,
+        "day" => amount.checked_mul(24 * 60).unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// When a due date falls on a clock `offset` from UTC: the day, and the time
@@ -935,7 +1015,7 @@ fn due_sort_key(task: &Task) -> String {
 /// only the five keys says that reason, as it always did, over the tasks it
 /// is given, and the setup's check that the token works is not answered by
 /// a copy.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Status {
     configured: bool,
@@ -949,6 +1029,18 @@ struct Status {
     /// When a stale answer was read from Todoist, RFC 3339 on this machine's
     /// clock, to the second; empty for an answer read now.
     cached_at: String,
+    /// The tasks were worked out on this machine, from the copy `sync`
+    /// keeps with the queued changes made to it, since Todoist could not be
+    /// asked: `stale` is true beside it, and `cached_at` is when the copy
+    /// was synced. False for a view's own last answer, served as it was.
+    offline: bool,
+    /// When the copy on this machine was last synced with Todoist, RFC 3339
+    /// as `cached_at` is, and empty where it never has been.
+    synced_at: String,
+    /// How many commands are kept on this machine, waiting to be sent, one
+    /// for each change but an `edit` that moves a task, which is two: a
+    /// caller that sees more than none runs `sync` when it can.
+    queued: usize,
 }
 
 /// The `error` string for a failed request.
@@ -981,43 +1073,87 @@ fn view(mut tasks: Vec<Task>, today: Date, max: usize, order: Order) -> Status {
     Status { configured: true, count, overdue, tasks, ..Status::default() }
 }
 
-/// Print a view: the tasks `fetch` finds, kept under `kept_as` as the last
-/// good answer; or, where Todoist could not be asked, the last good answer
-/// marked stale; or why it found none.
+/// Print a view: the tasks `fetch` finds, with the changes still queued
+/// made to them, kept under `kept_as` as the last good answer; or, where
+/// Todoist could not be asked, the newer of the view's last good answer
+/// and the view `offline` makes of the copy `sync` keeps; or why it found
+/// none.
+///
+/// `offline` is the view's own choice of tasks, made of every task the copy
+/// holds, as Todoist's filter would have made it: `None` for a view whose
+/// filter this program cannot read, `filter`'s, which serves only its last
+/// answer. The newer of the two, since a copy last synced a week ago is
+/// not to be shown over the answer the bar read an hour ago.
 fn print_view(
     max: usize,
     order: Order,
     clock: Clock,
     kept_as: &str,
     fetch: impl FnOnce(&Api, &Token) -> Result<Vec<Task>, ReqError>,
+    offline: Option<&dyn Fn(Vec<Task>) -> Vec<Task>>,
 ) -> ExitCode {
     let Some(tok) = token() else {
         return emit::json(&Status::default());
     };
+    let here = Local::read();
+    let marked =
+        |status: Status| Status { synced_at: here.synced_at(), queued: here.queue.len(), ..status };
     match fetch(&Api::new(), &tok) {
         Ok(tasks) => {
-            let shown = view(tasks, clock.today, max, order);
+            let shown = marked(view(here.applied(tasks, clock.offset), clock.today, max, order));
             keep(kept_as, &shown, clock.now);
             emit::json(&shown)
         }
         Err(error) => {
             let reason = status_error(&error);
-            match served::<Status>(kept_as, &error) {
-                Some(last) => {
-                    emit::json(&Status { configured: true, error: reason, stale: true, ..last })
-                }
-                None => {
-                    emit::json(&Status { configured: true, error: reason, ..Status::default() })
-                }
+            let kept = served::<Status>(kept_as, &error);
+            let copy = here.copy.as_ref().filter(|_| passing(&error));
+            let worked_out = copy.zip(offline).filter(|(copy, _)| {
+                kept.as_ref().is_none_or(|(_, kept_at)| copy.synced_unix >= *kept_at)
+            });
+            if let Some((copy, choose)) = worked_out {
+                let tasks = choose(here.applied(copy.tasks(clock.offset), clock.offset));
+                let shown = view(tasks, clock.today, max, order);
+                return emit::json(&marked(Status {
+                    error: reason,
+                    stale: true,
+                    cached_at: copy.synced_at.clone(),
+                    offline: true,
+                    ..shown
+                }));
+            }
+            match kept {
+                Some((last, _)) => emit::json(&marked(Status {
+                    configured: true,
+                    error: reason,
+                    stale: true,
+                    offline: false,
+                    ..last
+                })),
+                None => emit::json(&marked(Status {
+                    configured: true,
+                    error: reason,
+                    ..Status::default()
+                })),
             }
         }
     }
 }
 
 fn cmd_status(clock: Clock) -> ExitCode {
-    print_view(MAX_TASKS, by_day, clock, "status.json", |api, tok| {
-        fetch_tasks(api, tok, clock.offset)
-    })
+    // Today's and the overdue: every dated task before tomorrow.
+    let end = clock.today.next_day();
+    let offline = move |tasks: Vec<Task>| -> Vec<Task> {
+        tasks.into_iter().filter(|t| falls_before(t, end)).collect()
+    };
+    print_view(
+        MAX_TASKS,
+        by_day,
+        clock,
+        "status.json",
+        |api, tok| fetch_tasks(api, tok, clock.offset),
+        Some(&offline),
+    )
 }
 
 // ── upcoming ─────────────────────────────────────────────────────────────────
@@ -1030,9 +1166,15 @@ fn cmd_status(clock: Clock) -> ExitCode {
 /// are undated ones, which fall on no day.
 fn cmd_upcoming(days: i64, clock: Clock) -> ExitCode {
     let days = window_days(days, MAX_DAYS);
-    print_view(MAX_LISTED, by_day, clock, &format!("upcoming-{days}.json"), |api, tok| {
-        fetch_upcoming_with(clock, days, |path, params| api.get(path, tok, params))
-    })
+    let offline = move |tasks: Vec<Task>| within_days(tasks, clock.today, days);
+    print_view(
+        MAX_LISTED,
+        by_day,
+        clock,
+        &format!("upcoming-{days}.json"),
+        |api, tok| fetch_upcoming_with(clock, days, |path, params| api.get(path, tok, params)),
+        Some(&offline),
+    )
 }
 
 /// The days a window looks ahead: those asked, from one to `most`. A window
@@ -1103,9 +1245,15 @@ fn within_days(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
 /// Every one the page holds is listed, by priority, the highest first.
 fn cmd_matrix(days: i64, clock: Clock) -> ExitCode {
     let days = window_days(days, MAX_DAYS);
-    print_view(MAX_PAGE, by_priority, clock, &format!("matrix-{days}.json"), |api, tok| {
-        fetch_matrix_with(clock, days, |path, params| api.get(path, tok, params))
-    })
+    let offline = move |tasks: Vec<Task>| in_matrix(tasks, clock.today, days);
+    print_view(
+        MAX_PAGE,
+        by_priority,
+        clock,
+        &format!("matrix-{days}.json"),
+        |api, tok| fetch_matrix_with(clock, days, |path, params| api.get(path, tok, params)),
+        Some(&offline),
+    )
 }
 
 /// The filter that finds the matrix's tasks: the calendar's days, and the
@@ -1144,9 +1292,15 @@ fn in_matrix(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
 /// unmarked.
 fn cmd_calendar(days: i64, clock: Clock) -> ExitCode {
     let days = window_days(days, MAX_CALENDAR_DAYS);
-    print_view(MAX_PAGE, by_time, clock, &format!("calendar-{days}.json"), |api, tok| {
-        fetch_calendar_with(clock, days, |path, params| api.get(path, tok, params))
-    })
+    let offline = move |tasks: Vec<Task>| in_calendar(tasks, clock.today, days);
+    print_view(
+        MAX_PAGE,
+        by_time,
+        clock,
+        &format!("calendar-{days}.json"),
+        |api, tok| fetch_calendar_with(clock, days, |path, params| api.get(path, tok, params)),
+        Some(&offline),
+    )
 }
 
 /// The filter that finds the calendar's tasks: the overdue, and the days
@@ -1182,9 +1336,17 @@ fn in_calendar(tasks: Vec<Task>, today: Date, days: i64) -> Vec<Task> {
 /// steps in one ordered list; `count` is the number listed. Kept as
 /// `review.json` and served stale as the other views are.
 fn cmd_review(clock: Clock) -> ExitCode {
-    print_view(MAX_REVIEW, by_priority, clock, "review.json", |api, tok| {
-        fetch_review_with(clock.offset, |path, params| api.get(path, tok, params))
-    })
+    // Every open task the copy holds, cut to the review's thousand by the
+    // view, as the pages are.
+    let offline = |tasks: Vec<Task>| tasks;
+    print_view(
+        MAX_REVIEW,
+        by_priority,
+        clock,
+        "review.json",
+        |api, tok| fetch_review_with(clock.offset, |path, params| api.get(path, tok, params)),
+        Some(&offline),
+    )
 }
 
 /// The account's open tasks, a page of 200 at a time through `get`, each
@@ -1239,8 +1401,8 @@ struct Project {
     inbox: bool,
 }
 
-/// What `projects` prints, with `stale` and `cached_at` as `Status` has
-/// them.
+/// What `projects` prints, with `stale`, `cached_at`, `offline` and
+/// `synced_at` as `Status` has them.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Projects {
@@ -1249,37 +1411,30 @@ struct Projects {
     error: String,
     stale: bool,
     cached_at: String,
+    offline: bool,
+    synced_at: String,
 }
 
 /// The account's projects, in Todoist's order, kept as `status` keeps its
 /// tasks: the page's choice of a default project and the popup's list of
-/// projects are still there to choose from offline.
+/// projects are still there to choose from offline, from the view's last
+/// answer or the copy `sync` keeps, the newer of the two.
 fn cmd_projects(clock: Clock) -> ExitCode {
-    let Some(tok) = token() else {
-        return emit::json(&Projects::default());
-    };
-    match Api::new().get("/projects", &tok, &[("limit", PAGE)]) {
-        Ok(data) => {
-            let listed = Projects {
-                configured: true,
+    print_listing(
+        clock,
+        "projects.json",
+        |api, tok| {
+            let data = api.get("/projects", tok, &[("limit", PAGE)])?;
+            Ok(Projects {
                 projects: projects_of(task_array(&data, &["results"])),
                 ..Projects::default()
-            };
-            keep("projects.json", &listed, clock.now);
-            emit::json(&listed)
-        }
-        Err(error) => {
-            let reason = status_error(&error);
-            match served::<Projects>("projects.json", &error) {
-                Some(last) => {
-                    emit::json(&Projects { configured: true, error: reason, stale: true, ..last })
-                }
-                None => {
-                    emit::json(&Projects { configured: true, error: reason, ..Projects::default() })
-                }
-            }
-        }
-    }
+            })
+        },
+        |copy| Projects {
+            projects: projects_of(&copy.listed(&copy.projects)),
+            ..Projects::default()
+        },
+    )
 }
 
 fn projects_of(raw: &[Value]) -> Vec<Project> {
@@ -1310,9 +1465,19 @@ fn cmd_project(project_id: Option<&str>, clock: Clock) -> ExitCode {
             ..Status::default()
         });
     }
-    print_view(MAX_LISTED, by_day, clock, &format!("project-{project_id}.json"), |api, tok| {
-        fetch_project_with(&project_id, clock.offset, |path, params| api.get(path, tok, params))
-    })
+    let offline = |tasks: Vec<Task>| -> Vec<Task> {
+        tasks.into_iter().filter(|t| t.project_id == project_id).collect()
+    };
+    print_view(
+        MAX_LISTED,
+        by_day,
+        clock,
+        &format!("project-{project_id}.json"),
+        |api, tok| {
+            fetch_project_with(&project_id, clock.offset, |path, params| api.get(path, tok, params))
+        },
+        Some(&offline),
+    )
 }
 
 fn fetch_project_with(
@@ -1356,6 +1521,13 @@ fn cache_dir_from(xdg: Option<std::ffi::OsString>, home: &Path) -> PathBuf {
 /// account: a directory another account could read, or one a link points
 /// somewhere else, is not where they go.
 fn private_dir(make: bool) -> Option<PathBuf> {
+    owned_dir(make, true)
+}
+
+/// `private_dir`, saying on stderr why the directory is not used only
+/// where `say` is set: a run reads the directory more than once, the copy
+/// and the queue before the view's answer, and says so once.
+fn owned_dir(make: bool, say: bool) -> Option<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     let dir = cache_dir();
     if make {
@@ -1365,6 +1537,9 @@ fn private_dir(make: bool) -> Option<PathBuf> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
     if !meta.is_dir() || meta.uid() != euid {
+        if !say {
+            return None;
+        }
         eprintln!(
             "jayos-todoist: {} is not a directory of this account's, so nothing is kept there",
             dir.display()
@@ -1374,6 +1549,9 @@ fn private_dir(make: bool) -> Option<PathBuf> {
     if meta.mode() & 0o077 != 0
         && fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).is_err()
     {
+        if !say {
+            return None;
+        }
         eprintln!(
             "jayos-todoist: {} is open to other accounts, so nothing is kept there",
             dir.display()
@@ -1412,6 +1590,12 @@ fn keep(name: &str, answer: &impl Serialize, read_at: OffsetDateTime) {
 /// renamed over it, so that a reader finds the old file or the new one and
 /// never half of one.
 fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    write_file(path, text, false)
+}
+
+/// `write_private`, and where `durable` is set the file flushed to the disk
+/// before it is renamed into place: `write_durable` says why.
+fn write_file(path: &Path, text: &str, durable: bool) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let beside = path.with_file_name(format!(".{name}.{}", std::process::id()));
@@ -1421,6 +1605,9 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
         let mut file =
             fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&beside)?;
         file.write_all(text.as_bytes())?;
+        if durable {
+            file.sync_all()?;
+        }
         fs::rename(&beside, path)
     })();
     if written.is_err() {
@@ -1430,13 +1617,37 @@ fn write_private(path: &Path, text: &str) -> io::Result<()> {
 }
 
 /// The last good answer under `name`, where `error` lets it stand and there
-/// is one to read.
-fn served<T: DeserializeOwned>(name: &str, error: &ReqError) -> Option<T> {
+/// is one to read, with the moment it was read, in seconds since 1970, from
+/// its `cached_at`: 0 where that does not read, which any copy is newer
+/// than.
+fn served<T: DeserializeOwned>(name: &str, error: &ReqError) -> Option<(T, i64)> {
     if !passing(error) {
         return None;
     }
     let text = fs::read_to_string(private_dir(false)?.join(name)).ok()?;
-    serde_json::from_str(&text).ok()
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let at = unix_of(&text_of(value.get("cached_at"))).unwrap_or(0);
+    Some((serde_json::from_value(value).ok()?, at))
+}
+
+/// The seconds since 1970 of a moment as `rfc3339` writes it,
+/// `2026-12-04T09:30:00+10:00`: the one shape this program writes and
+/// reads back, so nothing more is read. `None` for anything else.
+fn unix_of(text: &str) -> Option<i64> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() != 25 || !matches!(chars.get(19), Some('+' | '-')) || chars.get(22) != Some(&':')
+    {
+        return None;
+    }
+    let date = parse_due_date(text)?;
+    let clock = parse_clock(text)?;
+    let field = |at: usize| -> Option<i8> {
+        let digits: String = chars.get(at..at + 2)?.iter().collect();
+        digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok()).flatten()
+    };
+    let sign = if chars[19] == '-' { -1 } else { 1 };
+    let offset = UtcOffset::from_hms(sign * field(20)?, sign * field(23)?, 0).ok()?;
+    Some(PrimitiveDateTime::new(date, clock).assume_offset(offset).unix_timestamp())
 }
 
 /// Whether a failure leaves the last good answer standing: Todoist not
@@ -1512,18 +1723,27 @@ fn cmd_due_soon(minutes: i64, clock: Clock) -> ExitCode {
         return emit::json(&Status::default());
     };
     let api = Api::new();
-    let failed = |error: String| Status { configured: true, error, ..Status::default() };
+    // A task closed or moved while Todoist could not be reached is not one
+    // to be reminded of: the queued changes are made to what Todoist says.
+    let here = Local::read();
+    let marked = Status {
+        configured: true,
+        synced_at: here.synced_at(),
+        queued: here.queue.len(),
+        ..Status::default()
+    };
+    let failed = |error: String| Status { error, ..marked.clone() };
     match fetch_due_with(clock.offset, |path, params| api.get(path, &tok, params)) {
         Err(error) => emit::json(&failed(status_error(&error))),
-        Ok(tasks) => match remind_once(due_within(tasks, clock, minutes), clock.now) {
-            Some(named) => emit::json(&Status {
-                configured: true,
-                count: named.len(),
-                tasks: named,
-                ..Status::default()
-            }),
-            None => emit::json(&failed("no record".to_string())),
-        },
+        Ok(tasks) => {
+            let soon = due_within(here.applied(tasks, clock.offset), clock, minutes);
+            match remind_once(soon, clock.now) {
+                Some(named) => {
+                    emit::json(&Status { count: named.len(), tasks: named, ..marked.clone() })
+                }
+                None => emit::json(&failed("no record".to_string())),
+            }
+        }
     }
 }
 
@@ -1649,7 +1869,7 @@ fn task_id_ok(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn cmd_complete(task_id: Option<&str>) -> ExitCode {
+fn cmd_complete(task_id: Option<&str>, clock: Clock) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
         return emit::failure("no token configured");
@@ -1661,24 +1881,21 @@ fn cmd_complete(task_id: Option<&str>) -> ExitCode {
         return emit::failure("that is not a task id");
     }
 
-    let api = Api::new();
-    if close_task_with(task_id, |path| post_empty(&api, path, &tok)).is_ok() {
-        return emit::success();
-    }
-    // The reason is on stderr already, from the request that failed. This
-    // message stays vague on purpose: it is printed on stdout, and nothing
-    // about a rejected credential belongs there.
-    emit::failure("could not close the task")
-}
-
-/// The one request a close makes, through `post`, so that a test can count it.
-///
-/// It once tried rest/v2 after v1; BASE_V1 says why it no longer does.
-fn close_task_with(
-    task_id: &str,
-    post: impl FnOnce(&str) -> Result<(), ReqError>,
-) -> Result<(), ReqError> {
-    post(&format!("/tasks/{task_id}/close"))
+    // `item_close`, which does what Todoist's own apps do: a task is
+    // completed, and a repeating one moved to its next date. A Sync command
+    // and not `POST /tasks/<id>/close`, so that it carries a UUID, and a
+    // close sent again -- after an answer that never came, or from the
+    // queue -- is not a repeating task moved on by two dates.
+    //
+    // The failure stays vague on purpose, as it always has: the reason is
+    // on stderr, from the request that failed.
+    commit(
+        &tok,
+        vec![Command::new("item_close", serde_json::json!({ "id": task_id }), "complete", task_id)],
+        "could not close the task",
+        false,
+        clock.now,
+    )
 }
 
 // ── reopen ───────────────────────────────────────────────────────────────────
@@ -1690,7 +1907,10 @@ fn close_task_with(
 /// repeating task is not closed by a close but moved to its next date, which
 /// a reopen does not move back; the popup offers no Undo for one, and the
 /// `recurring` key is how it knows.
-fn cmd_reopen(task_id: Option<&str>) -> ExitCode {
+///
+/// `item_uncomplete`, a Sync command with a UUID, as a close is: an Undo
+/// queued while Todoist could not be reached goes after the close it undoes.
+fn cmd_reopen(task_id: Option<&str>, clock: Clock) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
         return emit::failure("no token configured");
@@ -1698,10 +1918,18 @@ fn cmd_reopen(task_id: Option<&str>) -> ExitCode {
     if !task_id_ok(task_id) {
         return emit::failure("reopen needs a task id");
     }
-    match post_empty(&Api::new(), &format!("/tasks/{task_id}/reopen"), &tok) {
-        Ok(()) => emit::success(),
-        Err(_) => emit::failure("could not reopen the task"),
-    }
+    commit(
+        &tok,
+        vec![Command::new(
+            "item_uncomplete",
+            serde_json::json!({ "id": task_id }),
+            "reopen",
+            task_id,
+        )],
+        "could not reopen the task",
+        false,
+        clock.now,
+    )
 }
 
 // ── postpone ─────────────────────────────────────────────────────────────────
@@ -1864,11 +2092,12 @@ fn clear_body(task: &Value) -> Result<Option<Value>, &'static str> {
 /// Todoist's own apps name them. What the matrix runs to move a task from
 /// one quadrant to another.
 ///
-/// One request and no read first, unlike `postpone`: a priority is a field
-/// of its own, and an update that names it alone leaves the task's date,
-/// and a repeating task's rule, as they were, so no task has to be told
-/// apart. The level is refused before anything is sent, as an id is.
-fn cmd_priority(task_id: Option<&str>, level: &str) -> ExitCode {
+/// One `item_update` and no read first, unlike `postpone`: a priority is a
+/// field of its own, and an update that names it alone leaves the task's
+/// date, and a repeating task's rule, as they were, so no task has to be
+/// told apart. The level is refused before anything is sent, as an id is.
+/// A Sync command, queued where Todoist cannot be reached, as `commit` says.
+fn cmd_priority(task_id: Option<&str>, level: &str, clock: Clock) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
         return emit::failure("no token configured");
@@ -1879,12 +2108,18 @@ fn cmd_priority(task_id: Option<&str>, level: &str) -> ExitCode {
     let Some(level) = priority_level(level) else {
         return emit::failure("priority takes 1, 2, 3 or 4, or p1 to p4, p1 the highest");
     };
-    match Api::new().post(&format!("/tasks/{task_id}"), &tok, Some(&priority_body(level))) {
-        Ok(_) => emit::success(),
-        Err(error) => {
-            emit::failure(format!("could not set the task's priority: {}", status_error(&error)))
-        }
-    }
+    commit(
+        &tok,
+        vec![Command::new(
+            "item_update",
+            update_args(task_id, priority_body(level)),
+            "priority",
+            task_id,
+        )],
+        "could not set the task's priority",
+        true,
+        clock.now,
+    )
 }
 
 /// The level `text` names, 1 the highest to 4: a digit, or the same with a
@@ -2059,7 +2294,7 @@ fn add_subtask_with(
 /// Task*), and nothing undoes a delete, unlike a close, which `reopen`
 /// undoes. So nothing is asked here and nothing is kept: the shell holds a
 /// removal for a while before it runs this, and that while is the undo.
-fn cmd_delete(task_id: Option<&str>) -> ExitCode {
+fn cmd_delete(task_id: Option<&str>, clock: Clock) -> ExitCode {
     let task_id = task_id.unwrap_or("").trim();
     let Some(tok) = token() else {
         return emit::failure("no token configured");
@@ -2067,20 +2302,16 @@ fn cmd_delete(task_id: Option<&str>) -> ExitCode {
     if !task_id_ok(task_id) {
         return emit::failure("delete needs a task id");
     }
-    let api = Api::new();
-    match delete_task_with(task_id, |path| api.delete(path, &tok)) {
-        Ok(()) => emit::success(),
-        Err(error) => emit::failure(format!("could not delete the task: {}", status_error(&error))),
-    }
-}
-
-/// The one request a delete makes, through `delete`, so that a test can
-/// count it.
-fn delete_task_with(
-    task_id: &str,
-    delete: impl FnOnce(&str) -> Result<(), ReqError>,
-) -> Result<(), ReqError> {
-    delete(&format!("/tasks/{task_id}"))
+    // `item_delete`, with a UUID, queued where Todoist cannot be reached:
+    // a delete queued behind a close of the same task finds it closed, and
+    // Todoist deletes it all the same.
+    commit(
+        &tok,
+        vec![Command::new("item_delete", serde_json::json!({ "id": task_id }), "delete", task_id)],
+        "could not delete the task",
+        true,
+        clock.now,
+    )
 }
 
 // ── add ──────────────────────────────────────────────────────────────────────
@@ -2195,6 +2426,1745 @@ fn cmd_add(text: &str, project: Option<&str>) -> ExitCode {
 /// a word that starts with `#` and has more after it.
 fn names_a_project(text: &str) -> bool {
     text.split_whitespace().any(|word| word.len() > 1 && word.starts_with('#'))
+}
+
+// ── the copy on this machine ─────────────────────────────────────────────────
+
+/// The copy of the account `sync` keeps, in the cache directory.
+const SYNCED: &str = "sync.json";
+
+/// The changes kept on this machine, waiting to be sent, in the order made.
+const QUEUE: &str = "queue.json";
+
+/// The changes Todoist refused when they were sent from the queue, kept
+/// until `sync` has said them.
+const DROPPED: &str = "dropped.json";
+
+/// The lock every change and every sync takes, so that two runs at once
+/// cannot each read the queue, add to it and write it back, one of the two
+/// additions lost.
+const LOCK: &str = "queue.lock";
+
+/// What `sync` asks Todoist for: the tasks and what a task names, and
+/// nothing of the account's settings, collaborators or notifications.
+const RESOURCES: &str = r#"["items","projects","sections","labels","notes"]"#;
+
+/// The most changes kept waiting. A day offline is not a thousand changes,
+/// and a queue past this is something wrong, not a person working.
+const MAX_QUEUE: usize = 1000;
+
+/// The most commands one request carries: Todoist's reference's *Maximum
+/// Sync Commands* is 100.
+const BATCH: usize = 100;
+
+/// The most bytes of commands one request carries, half the 1 MiB its
+/// reference's *Payload Size* allows a POST, so that a batch of long
+/// comments is never refused whole for its size.
+const BATCH_BYTES: usize = 512 * 1024;
+
+/// The most a comment holds, in characters: Todoist's own limit for one,
+/// from its reference's *Create Comment*.
+const MAX_COMMENT: usize = 15000;
+
+/// The most `edit` or `comment` reads from stdin, in bytes: a comment at
+/// Todoist's limit, every character four bytes, with room to spare.
+const MAX_STDIN: u64 = 64 * 1024;
+
+/// The copy of the account `sync` keeps: each resource by id, as Todoist
+/// sent it, and the token that asks for what changed since.
+///
+/// Each object is kept whole, as sent, rather than cut to what a task
+/// prints, so that a key added to a task later is read from the copy as it
+/// is from an answer, with no sync to make it again.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Synced {
+    sync_token: String,
+    synced_at: String,
+    synced_unix: i64,
+    items: BTreeMap<String, Value>,
+    projects: BTreeMap<String, Value>,
+    sections: BTreeMap<String, Value>,
+    labels: BTreeMap<String, Value>,
+    notes: BTreeMap<String, Value>,
+}
+
+impl Synced {
+    /// Every open task the copy holds, as an answer's would be read.
+    fn tasks(&self, offset: UtcOffset) -> Vec<Task> {
+        normalise(&self.items.values().cloned().collect::<Vec<_>>(), offset)
+    }
+
+    /// The objects of one resource in Todoist's order: by `order_key`, the
+    /// order its reference says each sorts by, then by the older orders a
+    /// resource not yet moved to keys has, then by name.
+    fn listed(&self, of: &BTreeMap<String, Value>) -> Vec<Value> {
+        let mut listed: Vec<Value> = of.values().cloned().collect();
+        let order = |v: &Value| -> (String, i64, String) {
+            let number = ["child_order", "item_order", "section_order"]
+                .iter()
+                .find_map(|key| v.get(*key).and_then(Value::as_i64))
+                .unwrap_or(0);
+            (text_of(v.get("order_key")), number, text_of(v.get("name")))
+        };
+        listed.sort_by_key(order);
+        listed
+    }
+}
+
+/// Whether an object a sync sent is one to take out of the copy: deleted;
+/// a task completed; a project or a section archived. A full sync sends
+/// none of these, and an incremental one sends each to say it is gone.
+fn gone(resource: &str, object: &Value) -> bool {
+    let flag = |key: &str| object.get(key) == Some(&Value::Bool(true));
+    flag("is_deleted")
+        || (resource == "items" && flag("checked"))
+        || (matches!(resource, "projects" | "sections") && flag("is_archived"))
+}
+
+/// Make the copy what a sync's answer says: everything it sent put in, by
+/// id, over what was there, and everything it says is gone taken out; all
+/// of it replaced where the answer is a full sync. The answer's
+/// `sync_token` is what the next sync sends, and one without it is not an
+/// answer this can go on from, so the copy is left as it was.
+fn merge(copy: &mut Synced, answer: &Value, now: OffsetDateTime) -> Result<(), ReqError> {
+    let token = text_of(answer.get("sync_token"));
+    if token.is_empty() {
+        eprintln!("jayos-todoist: the sync's answer named no sync_token");
+        return Err(ReqError::BadBody("JSONDecodeError"));
+    }
+    let full = answer.get("full_sync") == Some(&Value::Bool(true));
+    for (resource, held) in [
+        ("items", &mut copy.items),
+        ("projects", &mut copy.projects),
+        ("sections", &mut copy.sections),
+        ("labels", &mut copy.labels),
+        ("notes", &mut copy.notes),
+    ] {
+        if full {
+            held.clear();
+        }
+        for object in answer.get(resource).and_then(Value::as_array).into_iter().flatten() {
+            let id = text_of(object.get("id"));
+            if id.is_empty() {
+                continue;
+            }
+            if gone(resource, object) {
+                held.remove(&id);
+            } else {
+                held.insert(id, object.clone());
+            }
+        }
+    }
+    copy.sync_token = token;
+    copy.synced_at = rfc3339(now);
+    copy.synced_unix = now.unix_timestamp();
+    Ok(())
+}
+
+/// What this machine holds of the account, read without the lock: the copy
+/// and the queue, each written whole and renamed into place, so a read
+/// finds the last one or the one before it and never half of one.
+#[derive(Debug, Default)]
+struct Local {
+    copy: Option<Synced>,
+    queue: Vec<Command>,
+}
+
+impl Local {
+    fn read() -> Local {
+        let Some(dir) = owned_dir(false, false) else {
+            return Local::default();
+        };
+        let copy = fs::read_to_string(dir.join(SYNCED))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        let queue = fs::read_to_string(dir.join(QUEUE))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        Local { copy, queue }
+    }
+
+    fn synced_at(&self) -> String {
+        self.copy.as_ref().map(|copy| copy.synced_at.clone()).unwrap_or_default()
+    }
+
+    /// `tasks` with each one's comments counted from the copy, and the
+    /// queued changes made to them in the order they were made: what
+    /// Todoist will say once the queue is sent.
+    fn applied(&self, mut tasks: Vec<Task>, offset: UtcOffset) -> Vec<Task> {
+        if let Some(copy) = &self.copy {
+            let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+            for note in copy.notes.values() {
+                *counts.entry(text_of(note.get("item_id"))).or_default() += 1;
+            }
+            for task in &mut tasks {
+                task.comment_count = counts.get(&task.id).copied().unwrap_or(0);
+            }
+        }
+        overlay(tasks, &self.queue, offset)
+    }
+}
+
+/// `tasks` with the changes `queue` holds made to them, in order.
+///
+/// What each command does is read from its own arguments, as Todoist would
+/// do it, so far as this program can say without Todoist: a close takes a
+/// task away, but not one that repeats, which Todoist moves to a next date
+/// only it can work out; a due date given as words is left as it was,
+/// since only Todoist's parser reads them. A reopened task is not put back,
+/// having no copy here to put back.
+fn overlay(mut tasks: Vec<Task>, queue: &[Command], offset: UtcOffset) -> Vec<Task> {
+    for command in queue {
+        let args = &command.args;
+        let id = text_of(args.get("id"));
+        match command.kind.as_str() {
+            "item_close" => tasks.retain(|t| t.id != id || t.recurring),
+            "item_delete" => tasks.retain(|t| t.id != id && t.parent_id != id),
+            "item_update" => {
+                if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                    apply_update(task, args, offset);
+                }
+            }
+            "item_move" => {
+                if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                    if let Some(project) = args.get("project_id") {
+                        task.project_id = text_of(Some(project));
+                        task.section_id.clear();
+                    }
+                    if let Some(section) = args.get("section_id") {
+                        task.section_id = text_of(Some(section));
+                    }
+                }
+            }
+            "note_add" => {
+                let of = text_of(args.get("item_id"));
+                if let Some(task) = tasks.iter_mut().find(|t| t.id == of) {
+                    task.comment_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    tasks
+}
+
+/// One `item_update`'s fields made to `task`, those this program can read.
+fn apply_update(task: &mut Task, args: &Value, offset: UtcOffset) {
+    if let Some(Value::String(content)) = args.get("content") {
+        task.content = content.clone();
+    }
+    if let Some(Value::String(description)) = args.get("description") {
+        task.description = description.clone();
+    }
+    if let Some(priority) = args.get("priority").and_then(Value::as_i64) {
+        task.priority = priority;
+    }
+    if let Some(labels) = args.get("labels").filter(|l| l.is_array()) {
+        task.labels = labels_of(Some(labels));
+    }
+    match args.get("deadline") {
+        Some(Value::Null) => task.deadline.clear(),
+        Some(deadline) => {
+            if let Some(day) = parse_due_date(&text_of(deadline.get("date"))) {
+                task.deadline = date_text(day);
+            }
+        }
+        None => {}
+    }
+    if let Some(duration) = args.get("duration") {
+        task.duration = minutes_of(Some(duration));
+    }
+    match args.get("due") {
+        Some(Value::Null) => {
+            task.due.clear();
+            task.day.clear();
+            task.time.clear();
+            task.recurring = false;
+            task.recurrence.clear();
+        }
+        Some(due) => {
+            // A date is read as Todoist would store it; words are left to
+            // Todoist's parser, and the task keeps its date until a sync.
+            let date = text_of(due.get("date"));
+            if !date.is_empty() {
+                (task.day, task.time) = day_and_time(&date, offset);
+                task.due = date;
+                task.recurring = false;
+                task.recurrence.clear();
+            }
+        }
+        None => {}
+    }
+}
+
+// ── the queue ────────────────────────────────────────────────────────────────
+
+/// One change, as a Sync command: what it does, its arguments, and the
+/// UUID Todoist knows it by.
+///
+/// The UUID is made once, when the change is, and kept with it until
+/// Todoist has answered it. Todoist does not run a command a second time
+/// that has the UUID of one it ran (its reference's *Command UUID*, for at
+/// least fourteen days), so a change sent again -- after an answer lost on
+/// the way back, or from the queue after a crash -- is made once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Command {
+    uuid: String,
+    #[serde(rename = "type")]
+    kind: String,
+    args: Value,
+    /// The id the command gives a thing it makes, until Todoist says the
+    /// real one; empty for a command that makes nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    temp_id: String,
+    /// The verb that made it, and the task it is of, for a report of a
+    /// change Todoist refused.
+    #[serde(default)]
+    verb: String,
+    #[serde(default)]
+    task_id: String,
+}
+
+impl Command {
+    fn new(kind: &str, args: Value, verb: &str, task_id: &str) -> Command {
+        Command {
+            uuid: new_uuid(),
+            kind: kind.to_string(),
+            args,
+            temp_id: String::new(),
+            verb: verb.to_string(),
+            task_id: task_id.to_string(),
+        }
+    }
+
+    /// A command that makes something, which Todoist names by `temp_id`
+    /// until it says the real id in its answer's `temp_id_mapping`.
+    fn making(kind: &str, args: Value, verb: &str, task_id: &str) -> Command {
+        Command { temp_id: new_uuid(), ..Command::new(kind, args, verb, task_id) }
+    }
+
+    /// The command as Todoist reads it: its type, UUID and arguments, and
+    /// its `temp_id` where it makes something, and nothing of this
+    /// program's own.
+    fn wire(&self) -> Value {
+        let mut wire =
+            serde_json::json!({ "type": self.kind, "uuid": self.uuid, "args": self.args });
+        if !self.temp_id.is_empty() {
+            wire["temp_id"] = Value::String(self.temp_id.clone());
+        }
+        wire
+    }
+}
+
+/// An `item_update`'s arguments: the task's id and `fields`.
+fn update_args(id: &str, fields: Value) -> Value {
+    let mut args = serde_json::json!({ "id": id });
+    if let (Some(args), Value::Object(fields)) = (args.as_object_mut(), fields) {
+        args.extend(fields);
+    }
+    args
+}
+
+/// A random UUID, version 4, from the kernel's random source.
+///
+/// Its whole job is to be unlike every other this account's changes carry,
+/// since Todoist skips a command whose UUID it has seen. A time and a count
+/// stand in where the kernel will not answer, which on Linux 3.17 and later
+/// it always does.
+fn new_uuid() -> String {
+    let mut bytes = [0u8; 16];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        // SAFETY: the pointer and length are of the unfilled end of
+        // `bytes`, which getrandom writes at most that many bytes into.
+        let got = unsafe {
+            libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
+        };
+        if got <= 0 {
+            break;
+        }
+        filled += got.unsigned_abs();
+    }
+    if filled < bytes.len() {
+        let nanos = OffsetDateTime::now_utc().unix_timestamp_nanos();
+        let seed = nanos ^ (i128::from(std::process::id()) << 64);
+        bytes.copy_from_slice(&seed.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+}
+
+/// A change Todoist refused when it was sent from the queue: the server's
+/// word stands, and the change is said, not kept to be refused again.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Dropped {
+    /// The command's UUID, as it was sent.
+    uuid: String,
+    /// The verb that made the change: `complete`, `edit`, `comment` and the
+    /// rest.
+    verb: String,
+    task_id: String,
+    /// Why, in `refusal`'s words.
+    error: String,
+    /// When it was refused, RFC 3339 on this machine's clock.
+    at: String,
+}
+
+/// The queue, held under the lock from the moment it is read until it is
+/// written back: one change at a time, and one sync, in the order they
+/// came.
+struct Queue {
+    /// Where it is kept; `None` where it cannot be kept, so that nothing is
+    /// queued and a change that cannot be sent says so.
+    dir: Option<PathBuf>,
+    /// Held while the queue is; let go as it is dropped.
+    _lock: Option<fs::File>,
+    commands: Vec<Command>,
+}
+
+impl Queue {
+    /// The queue, locked. Not kept where the cache directory is not this
+    /// account's, where the lock cannot be taken, or where the file is
+    /// there and cannot be read -- since writing over a queue this could
+    /// not read would lose what it holds.
+    ///
+    /// A file that reads and is not a queue is moved aside, named for the
+    /// moment, and said on stderr: kept, for a person to look at, and not
+    /// written over.
+    fn open(now: OffsetDateTime) -> Queue {
+        let none = Queue { dir: None, _lock: None, commands: Vec::new() };
+        let Some(dir) = private_dir(true) else {
+            return none;
+        };
+        let Some(lock) = lock(&dir.join(LOCK)) else {
+            eprintln!("jayos-todoist: could not lock the queue, so nothing is queued");
+            return none;
+        };
+        let path = dir.join(QUEUE);
+        let commands = match fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(commands) => commands,
+                Err(e) => {
+                    let aside = dir.join(format!("{QUEUE}.unread-{}", now.unix_timestamp()));
+                    eprintln!(
+                        "jayos-todoist: {} is not a queue ({e}); kept as {}",
+                        path.display(),
+                        aside.display()
+                    );
+                    if fs::rename(&path, &aside).is_err() {
+                        return none;
+                    }
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                eprintln!("jayos-todoist: could not read {}: {e}", path.display());
+                return none;
+            }
+        };
+        Queue { dir: Some(dir), _lock: Some(lock), commands }
+    }
+
+    /// Write the queue back, durably: whether it was.
+    fn save(&self) -> bool {
+        let Some(dir) = &self.dir else {
+            return false;
+        };
+        let Ok(text) = serde_json::to_string(&self.commands) else {
+            return false;
+        };
+        let path = dir.join(QUEUE);
+        match write_durable(&path, &text) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("jayos-todoist: could not keep {}: {e}", path.display());
+                false
+            }
+        }
+    }
+
+    /// Add `refused` to what `sync` will say, the newest hundred kept.
+    fn note_dropped(&self, refused: &[(Command, String)], now: OffsetDateTime) {
+        let Some(dir) = self.dir.as_ref().filter(|_| !refused.is_empty()) else {
+            return;
+        };
+        let path = dir.join(DROPPED);
+        let mut held: Vec<Dropped> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        for (command, why) in refused {
+            eprintln!(
+                "jayos-todoist: Todoist refused a queued {} of task {}: {why}",
+                command.verb, command.task_id
+            );
+            held.push(Dropped {
+                uuid: command.uuid.clone(),
+                verb: command.verb.clone(),
+                task_id: command.task_id.clone(),
+                error: why.clone(),
+                at: rfc3339(now),
+            });
+        }
+        let from = held.len().saturating_sub(100);
+        let text = serde_json::to_string(&held[from..]).unwrap_or_default();
+        if let Err(e) = write_durable(&path, &text) {
+            eprintln!("jayos-todoist: could not keep {}: {e}", path.display());
+        }
+    }
+
+    /// What `note_dropped` has kept, taken away where `clear` is set.
+    fn dropped(&self, clear: bool) -> Vec<Dropped> {
+        let Some(dir) = &self.dir else {
+            return Vec::new();
+        };
+        let path = dir.join(DROPPED);
+        let held: Vec<Dropped> = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if clear && !held.is_empty() {
+            let _ = fs::remove_file(&path);
+        }
+        held
+    }
+}
+
+/// A file locked for this run alone, made 0600 where it is missing, or
+/// `None` where it cannot be.
+fn lock(path: &Path) -> Option<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .ok()?;
+    loop {
+        // SAFETY: the descriptor is the open file's, which outlives the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Some(file);
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return None;
+        }
+    }
+}
+
+/// Write `text` to `path` as `write_private` does, and flush it to the disk
+/// before it is renamed into place, and the directory after: a queued
+/// change is the person's work, and a crash, or the power going, is to find
+/// the queue as it was or as it is, never empty.
+fn write_durable(path: &Path, text: &str) -> io::Result<()> {
+    write_file(path, text, true)?;
+    if let Some(dir) = path.parent() {
+        fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// What became of the commands a queue sent.
+#[derive(Debug, Default)]
+struct Replayed {
+    /// The UUIDs of the commands Todoist answered `ok`.
+    done: Vec<String>,
+    /// Each `temp_id` Todoist gave a real id.
+    made: BTreeMap<String, String>,
+    /// The commands it refused, each with why.
+    dropped: Vec<(Command, String)>,
+    /// Why the commands left in the queue were not answered: `None` where
+    /// every one was.
+    failure: Option<ReqError>,
+}
+
+/// Send `queue`, in order, in batches `send` makes requests of, and take
+/// out of it each command Todoist answered, whether it ran it or refused
+/// it. What it has not answered is left, in order, for the next time.
+///
+/// A batch whose request fails with a 400 or another refusal of the request
+/// itself was run by no command in it, and will not be if sent again (the
+/// reference's *Batching commands*): its commands are dropped, said, as a
+/// refusal of each is. A refused token keeps them, since the person can
+/// put that right, and so does anything that leaves it unknown whether
+/// they ran -- no answer, one cut short, a 429, a fault on Todoist's side,
+/// or an answer with no word of a command -- since sending them again with
+/// the same UUIDs runs only those that did not.
+fn replay(
+    queue: &mut Vec<Command>,
+    mut send: impl FnMut(&[Value]) -> Result<Value, ReqError>,
+) -> Replayed {
+    let mut out = Replayed::default();
+    while !queue.is_empty() {
+        let take = batch_len(queue);
+        let wire: Vec<Value> = queue[..take].iter().map(Command::wire).collect();
+        let answer = match send(&wire) {
+            Ok(answer) => answer,
+            Err(ReqError::Http(code))
+                if (400..500).contains(&code) && ![401, 403, 429].contains(&code) =>
+            {
+                for command in queue.drain(..take) {
+                    out.dropped.push((command, format!("http {code}")));
+                }
+                continue;
+            }
+            Err(error) => {
+                out.failure = Some(error);
+                break;
+            }
+        };
+        let Some(status) = answer.get("sync_status").and_then(Value::as_object) else {
+            eprintln!("jayos-todoist: the answer named no sync_status");
+            out.failure = Some(ReqError::BadBody("JSONDecodeError"));
+            break;
+        };
+        if let Some(made) = answer.get("temp_id_mapping").and_then(Value::as_object) {
+            for (temp, real) in made {
+                out.made.insert(temp.clone(), text_of(Some(real)));
+            }
+        }
+        let mut unanswered = Vec::new();
+        for command in queue.drain(..take) {
+            match status.get(&command.uuid) {
+                Some(Value::String(word)) if word == "ok" => out.done.push(command.uuid),
+                Some(refused) => {
+                    let why = refusal(refused);
+                    out.dropped.push((command, why));
+                }
+                None => unanswered.push(command),
+            }
+        }
+        if !unanswered.is_empty() {
+            eprintln!(
+                "jayos-todoist: Todoist's answer said nothing of {} command(s)",
+                unanswered.len()
+            );
+            let rest = std::mem::take(queue);
+            *queue = unanswered;
+            queue.extend(rest);
+            out.failure = Some(ReqError::BadBody("JSONDecodeError"));
+            break;
+        }
+    }
+    out
+}
+
+/// How many of the queue's first commands one request carries: BATCH at
+/// most, and no more than BATCH_BYTES of them, but always one.
+fn batch_len(queue: &[Command]) -> usize {
+    let mut bytes = 0;
+    let mut take = 0;
+    for command in queue.iter().take(BATCH) {
+        bytes += command.wire().to_string().len();
+        if take > 0 && bytes > BATCH_BYTES {
+            break;
+        }
+        take += 1;
+    }
+    take
+}
+
+/// The word for a command Todoist refused, from its error object's
+/// `error_tag`, `ITEM_NOT_FOUND`, kept to the characters a tag is made of,
+/// or its `error_code` where it has no tag. Todoist's own message is not
+/// repeated, since nothing here says what it may carry.
+fn refusal(error: &Value) -> String {
+    let tag: String = text_of(error.get("error_tag"))
+        .chars()
+        .filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || *c == '_')
+        .take(64)
+        .collect();
+    if !tag.is_empty() {
+        return format!("refused ({tag})");
+    }
+    match error.get("error_code").and_then(Value::as_i64) {
+        Some(code) => format!("refused (error {code})"),
+        None => "refused".to_string(),
+    }
+}
+
+/// Send commands to Todoist's Sync endpoint, and read its answer.
+fn send_commands(api: &Api, tok: &Token, batch: &[Value]) -> Result<Value, ReqError> {
+    let commands =
+        serde_json::to_string(batch).map_err(|_| ReqError::BadBody("JSONDecodeError"))?;
+    api.post_form("/sync", tok, &[("commands", &commands)])
+}
+
+/// What a change came to.
+#[derive(Debug, PartialEq)]
+enum Committed {
+    /// Todoist made it: the id of what it made, where it made something,
+    /// and how many earlier changes, sent before it, it refused.
+    Done { made: Option<String>, earlier: usize },
+    /// Kept on this machine, to be sent when Todoist can be reached.
+    Queued,
+    /// Not made, and not kept, with why.
+    Refused(String),
+}
+
+/// What became of the changes `ours`, the last in `queue`, once the queue
+/// is sent through `send`: and the earlier changes Todoist refused.
+///
+/// `kept` is whether the queue was written to the disk with them in it
+/// before anything was sent. A change that could not be sent is queued
+/// only where it was, and is otherwise taken out and said as not made; so
+/// is one whose token Todoist refused, since queued it would be made later,
+/// after an answer that said it was not.
+fn settle(
+    queue: &mut Vec<Command>,
+    ours: &[Command],
+    kept: bool,
+    send: impl FnMut(&[Value]) -> Result<Value, ReqError>,
+) -> (Committed, Vec<(Command, String)>) {
+    let uuids: Vec<&str> = ours.iter().map(|c| c.uuid.as_str()).collect();
+    let replayed = replay(queue, send);
+    let (mine, earlier): (Vec<_>, Vec<_>) =
+        replayed.dropped.into_iter().partition(|(c, _)| uuids.contains(&c.uuid.as_str()));
+    if let Some((_, why)) = mine.into_iter().next() {
+        queue.retain(|c| !uuids.contains(&c.uuid.as_str()));
+        // A batch is not one transaction (the reference's *Batching
+        // commands*): what ran before the refusal stays made, and is said.
+        let made = uuids.iter().filter(|u| replayed.done.iter().any(|d| d == *u)).count();
+        let why = if made > 0 {
+            format!("{why}, though {made} of its {} changes were made", uuids.len())
+        } else {
+            why
+        };
+        return (Committed::Refused(why), earlier);
+    }
+    if uuids.iter().all(|u| replayed.done.iter().any(|d| d == u)) {
+        let made = ours.iter().find_map(|c| replayed.made.get(&c.temp_id)).cloned();
+        let made = made.filter(|id| task_id_ok(id));
+        return (Committed::Done { made, earlier: earlier.len() }, earlier);
+    }
+    let failure = replayed.failure.unwrap_or(ReqError::BadBody("JSONDecodeError"));
+    if !kept || matches!(failure, ReqError::Http(401 | 403)) {
+        queue.retain(|c| !uuids.contains(&c.uuid.as_str()));
+        return (Committed::Refused(status_error(&failure)), earlier);
+    }
+    (Committed::Queued, earlier)
+}
+
+/// Make the changes `ours`: queued first, written to the disk, then sent
+/// with whatever the queue held before them, in order; and print what
+/// became of them, in the envelope.
+///
+/// Written before it is sent, so that a crash, a kill or the power going
+/// while the request is out leaves the change in the queue, with its UUID,
+/// and the next sync sends it again -- made once, whether or not the first
+/// request reached Todoist. Where Todoist cannot be reached, the answer is
+/// `{"ok": true, "queued": true, "message": ...}`, exit 0: the change will
+/// be made, and a caller that took it for a failure and made it again
+/// would make it twice. `fail` heads the failure's words, with the reason
+/// after it where `reason` is set.
+fn commit(
+    tok: &Token,
+    ours: Vec<Command>,
+    fail: &str,
+    reason: bool,
+    now: OffsetDateTime,
+) -> ExitCode {
+    let mut queue = Queue::open(now);
+    if queue.commands.len() + ours.len() > MAX_QUEUE {
+        return emit::failure(format!(
+            "{fail}: {MAX_QUEUE} changes are waiting to be sent already"
+        ));
+    }
+    queue.commands.extend(ours.iter().cloned());
+    let kept = queue.save();
+    let api = Api::new();
+    let (committed, earlier) =
+        settle(&mut queue.commands, &ours, kept, |batch| send_commands(&api, tok, batch));
+    if queue.dir.is_some() {
+        queue.save();
+    }
+    queue.note_dropped(&earlier, now);
+    match committed {
+        Committed::Done { made: Some(id), .. } => emit::success_with_id(id),
+        Committed::Done { earlier: 0, .. } => emit::success(),
+        Committed::Done { earlier, .. } => emit::success_with(format!(
+            "{earlier} change(s) made earlier were refused by Todoist; sync says which"
+        )),
+        Committed::Queued => emit::success_queued(
+            "kept on this machine: Todoist could not be reached, and it is sent with the next sync",
+        ),
+        Committed::Refused(why) if reason => emit::failure(format!("{fail}: {why}")),
+        Committed::Refused(_) => emit::failure(fail),
+    }
+}
+
+// ── sync ─────────────────────────────────────────────────────────────────────
+
+/// What `sync` prints.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SyncReply {
+    /// Whether the queue was sent, every change in it answered, and the
+    /// copy brought up to date.
+    ok: bool,
+    /// Why not, in `status`'s words, `no token configured`, or `no record`
+    /// where the copy could not be kept; empty where `ok`.
+    error: String,
+    /// Whether Todoist sent the whole account, not what changed since the
+    /// last sync.
+    full: bool,
+    /// When the copy was last brought up to date, RFC 3339, and empty
+    /// where it never has been.
+    synced_at: String,
+    /// How many open tasks the copy holds.
+    tasks: usize,
+    /// How many queued changes Todoist made this time.
+    sent: usize,
+    /// How many are still queued.
+    queued: usize,
+    /// The queued changes Todoist refused, this time and since the last
+    /// sync that said them, the oldest first.
+    dropped: Vec<Dropped>,
+}
+
+/// Send the queue, then bring the copy up to date: the whole account the
+/// first time, and after that what changed since the last sync, by the
+/// `sync_token` the last one gave.
+///
+/// What a caller runs when `queued` says changes are waiting, and now and
+/// then besides, so that there is a copy to work views out from when
+/// Todoist cannot be reached. Exit 0 where `ok`, and 1 where not, with
+/// `error` saying why, as a change's failure does. The queue is sent
+/// first, so that the copy it brings back has the changes in it. A refused
+/// change is said in `dropped` once, here, and the next sync's list starts
+/// again.
+fn cmd_sync(clock: Clock) -> ExitCode {
+    let say = |reply: SyncReply| {
+        let failed = !reply.ok;
+        let status = emit::json(&reply);
+        if failed {
+            ExitCode::from(1)
+        } else {
+            status
+        }
+    };
+    let Some(tok) = token() else {
+        return say(SyncReply { error: "no token configured".to_string(), ..SyncReply::default() });
+    };
+    let mut queue = Queue::open(clock.now);
+    let api = Api::new();
+    let replayed = replay(&mut queue.commands, |batch| send_commands(&api, &tok, batch));
+    if queue.dir.is_some() {
+        queue.save();
+    }
+    queue.note_dropped(&replayed.dropped, clock.now);
+    let mut copy: Synced = queue
+        .dir
+        .as_ref()
+        .and_then(|dir| fs::read_to_string(dir.join(SYNCED)).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let mut reply = SyncReply {
+        sent: replayed.done.len(),
+        queued: queue.commands.len(),
+        synced_at: copy.synced_at.clone(),
+        tasks: copy.items.len(),
+        ..SyncReply::default()
+    };
+    if let Some(failure) = replayed.failure {
+        return say(SyncReply {
+            error: status_error(&failure),
+            dropped: queue.dropped(false),
+            ..reply
+        });
+    }
+    let read = |since: &str| {
+        api.post_form("/sync", &tok, &[("sync_token", since), ("resource_types", RESOURCES)])
+    };
+    let since = if copy.sync_token.is_empty() { "*".to_string() } else { copy.sync_token.clone() };
+    let mut answer = read(&since);
+    // A token Todoist will not go on from is answered with a 400, which the
+    // whole account, asked for again, puts right.
+    if since != "*" && matches!(answer, Err(ReqError::Http(400))) {
+        copy = Synced::default();
+        answer = read("*");
+    }
+    let merged = answer.and_then(|answer| {
+        merge(&mut copy, &answer, clock.now)?;
+        Ok(answer.get("full_sync") == Some(&Value::Bool(true)))
+    });
+    let full = match merged {
+        Ok(full) => full,
+        Err(failure) => {
+            return say(SyncReply {
+                error: status_error(&failure),
+                dropped: queue.dropped(false),
+                ..reply
+            })
+        }
+    };
+    let saved = match (&queue.dir, serde_json::to_string(&copy)) {
+        (Some(dir), Ok(text)) => write_durable(&dir.join(SYNCED), &text).is_ok(),
+        _ => false,
+    };
+    if !saved {
+        return say(SyncReply {
+            error: "no record".to_string(),
+            dropped: queue.dropped(false),
+            ..reply
+        });
+    }
+    reply.ok = true;
+    reply.full = full;
+    reply.synced_at = copy.synced_at.clone();
+    reply.tasks = copy.items.len();
+    reply.dropped = queue.dropped(true);
+    say(reply)
+}
+
+// ── listings ─────────────────────────────────────────────────────────────────
+
+/// A document that lists something other than tasks: `projects`, `labels`,
+/// `sections` and `comments`, each with the keys `Status` closes with.
+trait Listing: Serialize + DeserializeOwned + Default {
+    fn mark(
+        &mut self,
+        error: String,
+        stale: bool,
+        cached_at: String,
+        offline: bool,
+        synced_at: String,
+    );
+}
+
+macro_rules! listing {
+    ($($doc:ty),*) => {$(
+        impl Listing for $doc {
+            fn mark(
+                &mut self,
+                error: String,
+                stale: bool,
+                cached_at: String,
+                offline: bool,
+                synced_at: String,
+            ) {
+                self.configured = true;
+                self.error = error;
+                self.stale = stale;
+                self.cached_at = cached_at;
+                self.offline = offline;
+                self.synced_at = synced_at;
+            }
+        }
+    )*};
+}
+listing!(Projects, Labels, Sections, Comments);
+
+/// Print a listing as `print_view` prints a view: what `fetch` finds, kept
+/// under `kept_as`; or, where Todoist could not be asked, the newer of the
+/// last answer and what `offline` makes of the copy `sync` keeps; or why
+/// there is none.
+fn print_listing<T: Listing>(
+    clock: Clock,
+    kept_as: &str,
+    fetch: impl FnOnce(&Api, &Token) -> Result<T, ReqError>,
+    offline: impl FnOnce(&Synced) -> T,
+) -> ExitCode {
+    let Some(tok) = token() else {
+        return emit::json(&T::default());
+    };
+    let here = Local::read();
+    match fetch(&Api::new(), &tok) {
+        Ok(mut listed) => {
+            listed.mark(String::new(), false, String::new(), false, here.synced_at());
+            keep(kept_as, &listed, clock.now);
+            emit::json(&listed)
+        }
+        Err(error) => {
+            let reason = status_error(&error);
+            let kept = served::<T>(kept_as, &error);
+            let copy = here.copy.as_ref().filter(|_| passing(&error)).filter(|copy| {
+                kept.as_ref().is_none_or(|(_, kept_at)| copy.synced_unix >= *kept_at)
+            });
+            let (mut shown, stale, cached_at, worked_out) = match (copy, kept) {
+                (Some(copy), _) => (offline(copy), true, copy.synced_at.clone(), true),
+                (None, Some((last, _))) => {
+                    let at = serde_json::to_value(&last)
+                        .map(|v| text_of(v.get("cached_at")))
+                        .unwrap_or_default();
+                    (last, true, at, false)
+                }
+                (None, None) => (T::default(), false, String::new(), false),
+            };
+            shown.mark(reason, stale, cached_at, worked_out, here.synced_at());
+            emit::json(&shown)
+        }
+    }
+}
+
+// ── labels ───────────────────────────────────────────────────────────────────
+
+/// A personal label, as an editor offers it.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Label {
+    id: String,
+    /// What a task's `labels` names it by.
+    name: String,
+    /// Todoist's name for the colour, as a project's is.
+    color: String,
+    favorite: bool,
+}
+
+/// What `labels` prints.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Labels {
+    configured: bool,
+    labels: Vec<Label>,
+    error: String,
+    stale: bool,
+    cached_at: String,
+    offline: bool,
+    synced_at: String,
+}
+
+fn labels_from(raw: &[Value]) -> Vec<Label> {
+    raw.iter()
+        .filter(|l| l.is_object())
+        .map(|l| Label {
+            id: text_of(l.get("id")),
+            name: text_of(l.get("name")),
+            color: text_of(l.get("color")),
+            favorite: l.get("is_favorite") == Some(&Value::Bool(true)),
+        })
+        .collect()
+}
+
+/// The account's personal labels, a page of 200, in Todoist's order: what
+/// an editor offers to put on a task. A label shared into a project by
+/// someone else is not among them, though a task may carry it.
+fn cmd_labels(clock: Clock) -> ExitCode {
+    print_listing(
+        clock,
+        "labels.json",
+        |api, tok| {
+            let data = api.get("/labels", tok, &[("limit", PAGE)])?;
+            Ok(Labels { labels: labels_from(task_array(&data, &["results"])), ..Labels::default() })
+        },
+        |copy| Labels { labels: labels_from(&copy.listed(&copy.labels)), ..Labels::default() },
+    )
+}
+
+// ── sections ─────────────────────────────────────────────────────────────────
+
+/// A section of a project.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Section {
+    id: String,
+    name: String,
+    project_id: String,
+}
+
+/// What `sections` prints.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Sections {
+    configured: bool,
+    sections: Vec<Section>,
+    error: String,
+    stale: bool,
+    cached_at: String,
+    offline: bool,
+    synced_at: String,
+}
+
+fn sections_from(raw: &[Value]) -> Vec<Section> {
+    raw.iter()
+        .filter(|s| s.is_object())
+        .map(|s| Section {
+            id: text_of(s.get("id")),
+            name: text_of(s.get("name")),
+            project_id: text_of(s.get("project_id")),
+        })
+        .collect()
+}
+
+/// One project's sections, or every project's where none is named, a page
+/// of 200, in Todoist's order: where an editor can move a task to. A
+/// project's id is held to what a task's is, as `project` holds it, since
+/// it names the file the answer is kept in.
+fn cmd_sections(project_id: Option<&str>, clock: Clock) -> ExitCode {
+    let project_id = project_id.unwrap_or("").trim().to_string();
+    if !project_id.is_empty() && !task_id_ok(&project_id) {
+        return emit::json(&Sections {
+            configured: token().is_some(),
+            error: "not a project id".to_string(),
+            ..Sections::default()
+        });
+    }
+    let kept_as = if project_id.is_empty() {
+        "sections.json".to_string()
+    } else {
+        format!("sections-{project_id}.json")
+    };
+    print_listing(
+        clock,
+        &kept_as,
+        |api, tok| {
+            let mut params = vec![("limit", PAGE)];
+            if !project_id.is_empty() {
+                params.push(("project_id", project_id.as_str()));
+            }
+            let data = api.get("/sections", tok, &params)?;
+            Ok(Sections {
+                sections: sections_from(task_array(&data, &["results"])),
+                ..Sections::default()
+            })
+        },
+        |copy| {
+            let mut sections = sections_from(&copy.listed(&copy.sections));
+            sections.retain(|s| project_id.is_empty() || s.project_id == project_id);
+            Sections { sections, ..Sections::default() }
+        },
+    )
+}
+
+// ── comments ─────────────────────────────────────────────────────────────────
+
+/// A comment on a task.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Comment {
+    id: String,
+    /// Its text, as written, Markdown and all.
+    content: String,
+    /// When it was posted, as Todoist sends it: an instant in UTC,
+    /// `2026-12-03T22:30:00.000000Z`.
+    posted_at: String,
+    /// The name of a file attached to it, and empty where none is.
+    file_name: String,
+}
+
+/// What `comments` prints.
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Comments {
+    configured: bool,
+    comments: Vec<Comment>,
+    error: String,
+    stale: bool,
+    cached_at: String,
+    offline: bool,
+    synced_at: String,
+}
+
+fn comments_from(raw: &[Value]) -> Vec<Comment> {
+    raw.iter()
+        .filter(|c| c.is_object() && c.get("is_deleted") != Some(&Value::Bool(true)))
+        .map(|c| Comment {
+            id: text_of(c.get("id")),
+            content: text_of(c.get("content")),
+            posted_at: text_of(c.get("posted_at")),
+            file_name: c
+                .get("file_attachment")
+                .map(|f| text_of(f.get("file_name")))
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A task's comments, the oldest first, a page of 200.
+///
+/// The id is held to what `task_id_ok` takes before anything is sent, as
+/// `project`'s is, and one that is not an id is said in `error`, with exit
+/// 0, as a view says it.
+fn cmd_comments(task_id: Option<&str>, clock: Clock) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim().to_string();
+    if !task_id_ok(&task_id) {
+        return emit::json(&Comments {
+            configured: token().is_some(),
+            error: if task_id.is_empty() { "no task" } else { "not a task id" }.to_string(),
+            ..Comments::default()
+        });
+    }
+    let by_posting = |mut comments: Vec<Comment>| {
+        comments.sort_by(|a, b| a.posted_at.cmp(&b.posted_at));
+        comments
+    };
+    print_listing(
+        clock,
+        &format!("comments-{task_id}.json"),
+        |api, tok| {
+            let data =
+                api.get("/comments", tok, &[("task_id", task_id.as_str()), ("limit", PAGE)])?;
+            Ok(Comments {
+                comments: by_posting(comments_from(task_array(&data, &["results"]))),
+                ..Comments::default()
+            })
+        },
+        |copy| {
+            let notes: Vec<Value> = copy
+                .notes
+                .values()
+                .filter(|n| text_of(n.get("item_id")) == task_id)
+                .cloned()
+                .collect();
+            Comments { comments: by_posting(comments_from(&notes)), ..Comments::default() }
+        },
+    )
+}
+
+/// Read what `edit --stdin` and `comment` are given on stdin: MAX_STDIN
+/// bytes at most, as UTF-8. `None`, with why, for more or for what is not
+/// text.
+///
+/// Stdin, and not the command line, because a process's arguments are
+/// anybody's on the machine to read, in /proc/<pid>/cmdline and in `ps`,
+/// and a task's words or a comment are the account's. Stdin is not.
+fn read_stdin(what: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_STDIN + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("{what} could not read stdin"))?;
+    if bytes.len() as u64 > MAX_STDIN {
+        return Err(format!("{what} takes {MAX_STDIN} bytes on stdin at most"));
+    }
+    String::from_utf8(bytes).map_err(|_| format!("{what}'s stdin is not UTF-8 text"))
+}
+
+/// Add a comment to a task, its text on stdin.
+///
+/// `note_add`, a Sync command with a UUID and a `temp_id`, queued where
+/// Todoist cannot be reached, as every change `commit` makes is. The answer
+/// is `{"ok": true, "id": <the comment's>}` where Todoist says which it
+/// made. The text is the whole of stdin, its ends trimmed and nothing else
+/// changed, a newline in it kept; empty, or past Todoist's 15000
+/// characters, it is refused before anything is sent.
+fn cmd_comment(task_id: Option<&str>, words: &[String], clock: Clock) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("comment needs a task id");
+    }
+    if !words.is_empty() {
+        return emit::failure("comment reads its text from stdin, and takes only a task id");
+    }
+    let text = match read_stdin("comment") {
+        Ok(text) => text.trim().to_string(),
+        Err(why) => return emit::failure(why),
+    };
+    if text.is_empty() {
+        return emit::failure("comment needs some text on stdin");
+    }
+    if text.chars().count() > MAX_COMMENT {
+        return emit::failure(format!("a comment is {MAX_COMMENT} characters at most"));
+    }
+    let add = Command::making(
+        "note_add",
+        serde_json::json!({ "item_id": task_id, "content": text }),
+        "comment",
+        task_id,
+    );
+    commit(&tok, vec![add], "could not add the comment", true, clock.now)
+}
+
+// ── filter ───────────────────────────────────────────────────────────────────
+
+/// The longest query Todoist takes, from its reference's *Get Tasks By
+/// Filter*.
+const MAX_QUERY: usize = 1024;
+
+/// The tasks a Todoist filter finds, a page of 200, by day, as `status`
+/// prints them: a saved filter's query, or one typed, `#Work & p1`.
+///
+/// The query is Todoist's to read, in English, and one it cannot read is
+/// a 400, said in `error` as `http 400`. Kept as `filter-<hash>.json`, by
+/// a hash of the query, and served stale as a view is; never worked out
+/// from the copy `sync` keeps, since only Todoist reads its filters.
+fn cmd_filter(query: &str, clock: Clock) -> ExitCode {
+    let query = query.trim();
+    let refused = |error: &str| {
+        emit::json(&Status {
+            configured: token().is_some(),
+            error: error.to_string(),
+            ..Status::default()
+        })
+    };
+    if query.is_empty() {
+        return refused("filter needs a query");
+    }
+    if query.chars().count() > MAX_QUERY {
+        return refused("a filter is 1024 characters at most");
+    }
+    print_view(
+        MAX_PAGE,
+        by_day,
+        clock,
+        &format!("filter-{:016x}.json", fnv1a(query)),
+        |api, tok| {
+            fetch_filter_with(query, clock.offset, |path, params| api.get(path, tok, params))
+        },
+        None,
+    )
+}
+
+/// FNV-1a, 64 bits: a file's name for a query, which is the person's
+/// words and is not put in a file name itself.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+// ── edit ─────────────────────────────────────────────────────────────────────
+
+/// The fields `edit` takes, as `--<field> <value>`, `--<field>=<value>` or
+/// keys of the JSON object `--stdin` reads.
+const EDIT_FIELDS: [&str; 8] =
+    ["content", "description", "due", "project", "section", "labels", "priority", "deadline"];
+
+/// `edit`'s words, in the order typed: the task's id, each field's value,
+/// and whether `--stdin` was given.
+///
+/// A field takes the word after it whatever that word is, so that
+/// `--content -x` is content that begins with a dash, and `--content=` is
+/// a value of nothing. A field given twice, a flag `edit` does not take, a
+/// field with no word after it, and a second id are each refused, with
+/// nothing sent: a mistyped field is a change the person did not ask for.
+fn edit_words(words: &[String]) -> Result<(String, BTreeMap<String, Value>, bool), String> {
+    let mut id: Option<String> = None;
+    let mut fields = BTreeMap::new();
+    let mut stdin = false;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--stdin" {
+            stdin = true;
+            continue;
+        }
+        if let Some(flag) = word.strip_prefix("--") {
+            let (name, value) = match flag.split_once('=') {
+                Some((name, value)) => (name, Some(value.to_string())),
+                None => (flag, None),
+            };
+            if !EDIT_FIELDS.contains(&name) {
+                return Err(format!("edit does not take --{name}"));
+            }
+            let value = match value {
+                Some(value) => value,
+                None => {
+                    words.next().cloned().ok_or_else(|| format!("edit's --{name} needs a value"))?
+                }
+            };
+            if fields.insert(name.to_string(), Value::String(value)).is_some() {
+                return Err(format!("edit was given --{name} twice"));
+            }
+            continue;
+        }
+        if id.is_some() {
+            return Err(
+                "edit takes one task id; its words go in --content, or on stdin".to_string()
+            );
+        }
+        id = Some(word.trim().to_string());
+    }
+    Ok((id.unwrap_or_default(), fields, stdin))
+}
+
+/// The fields of the JSON object `--stdin` read, put beside the flags'. A
+/// key `edit` does not take, and one a flag gave too, is refused; a null
+/// is `none` for the four fields that take it.
+fn stdin_fields(fields: &mut BTreeMap<String, Value>, text: &str) -> Result<(), String> {
+    let Ok(Value::Object(given)) = serde_json::from_str::<Value>(text) else {
+        return Err("edit's stdin is a JSON object of the fields to change".to_string());
+    };
+    for (name, value) in given {
+        if !EDIT_FIELDS.contains(&name.as_str()) {
+            return Err(format!("edit's stdin does not take {name}"));
+        }
+        let value = match value {
+            Value::Null if ["due", "section", "labels", "deadline"].contains(&name.as_str()) => {
+                Value::String("none".to_string())
+            }
+            other => other,
+        };
+        if fields.insert(name.clone(), value).is_some() {
+            return Err(format!("edit was given {name} twice"));
+        }
+    }
+    Ok(())
+}
+
+/// The changes `edit` makes, read from its fields: an `item_update`'s
+/// fields, and where the task goes.
+#[derive(Debug, Default, PartialEq)]
+struct EditPlan {
+    update: serde_json::Map<String, Value>,
+    /// To a project, a section, or out of its section: `item_move` takes
+    /// one place at a time.
+    to: Option<Place>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    Project(String),
+    Section(String),
+    /// Out of its section, to the top of its own project, which is the one
+    /// place `item_move` has no single field for.
+    NoSection,
+}
+
+/// The words a field's value is, where it is a string.
+fn field_text(name: &str, value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(text) => Ok(text.clone()),
+        Value::Number(n) if name == "priority" => Ok(n.to_string()),
+        _ => Err(format!("edit's {name} is text")),
+    }
+}
+
+/// Whether a value is the one word `none`, in any case.
+fn is_none(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("none")
+}
+
+/// Read `edit`'s fields into the changes it makes, or why they will not be.
+///
+/// `due` is words Todoist's own parser reads, `every monday 9am` among
+/// them, in English, or `none`; `deadline` a day, `YYYY-MM-DD`, or `none`;
+/// `labels` names split by commas, a list in `--stdin`'s JSON, or `none`
+/// for no labels; `priority` as `priority` takes it; `project` and
+/// `section` ids, and `section` `none` for out of its section. `content`
+/// is a task's words and cannot be empty; `description` can, which takes
+/// it away.
+fn edit_plan(fields: &BTreeMap<String, Value>) -> Result<EditPlan, String> {
+    let mut plan = EditPlan::default();
+    if fields.is_empty() {
+        return Err("edit needs something to change".to_string());
+    }
+    for (name, value) in fields {
+        let name = name.as_str();
+        let set = match name {
+            "content" => {
+                let text = field_text(name, value)?.trim().to_string();
+                if text.is_empty() {
+                    return Err("edit's content cannot be empty".to_string());
+                }
+                Value::String(text)
+            }
+            "description" => Value::String(field_text(name, value)?),
+            "due" => {
+                let text = field_text(name, value)?.trim().to_string();
+                if is_none(&text) {
+                    Value::Null
+                } else if text.is_empty() || text.chars().count() > 255 {
+                    return Err(
+                        "edit's due takes words Todoist reads as a date, or none".to_string()
+                    );
+                } else {
+                    serde_json::json!({ "string": text, "lang": "en" })
+                }
+            }
+            "deadline" => {
+                let text = field_text(name, value)?.trim().to_string();
+                if is_none(&text) {
+                    Value::Null
+                } else {
+                    match parse_due_date(&text).filter(|_| text.chars().count() == 10) {
+                        Some(day) => serde_json::json!({ "date": date_text(day) }),
+                        None => return Err("edit's deadline takes YYYY-MM-DD, or none".to_string()),
+                    }
+                }
+            }
+            "labels" => {
+                let names: Vec<String> = match value {
+                    Value::Array(names) => names
+                        .iter()
+                        .map(|n| n.as_str().map(|n| n.trim().to_string()).ok_or(()))
+                        .collect::<Result<_, _>>()
+                        .map_err(|()| "edit's labels are names".to_string())?,
+                    Value::String(text) if is_none(text) => Vec::new(),
+                    Value::String(text) => text.split(',').map(|n| n.trim().to_string()).collect(),
+                    _ => return Err("edit's labels are names".to_string()),
+                };
+                if names.iter().any(String::is_empty) {
+                    return Err("edit's labels are names split by commas, or none".to_string());
+                }
+                let mut unique: Vec<String> = Vec::new();
+                for label in names {
+                    if !unique.contains(&label) {
+                        unique.push(label);
+                    }
+                }
+                Value::from(unique)
+            }
+            "priority" => match priority_level(&field_text(name, value)?) {
+                Some(level) => Value::from(api_priority(level)),
+                None => {
+                    return Err("edit's priority takes 1, 2, 3 or 4, or p1 to p4, p1 the highest"
+                        .to_string())
+                }
+            },
+            "project" | "section" => {
+                let text = field_text(name, value)?.trim().to_string();
+                let place = if name == "section" && is_none(&text) {
+                    Place::NoSection
+                } else if !task_id_ok(&text) || is_none(&text) {
+                    // A task is always in a project, so a project of none
+                    // is no place, and not an id.
+                    return Err(format!("edit's {name} takes an id"));
+                } else if name == "project" {
+                    Place::Project(text)
+                } else {
+                    Place::Section(text)
+                };
+                plan.to = match (plan.to.take(), place) {
+                    (None, place) => Some(place),
+                    // Out of a section and into a project is the top of
+                    // that project: the project says it all.
+                    (Some(Place::NoSection), Place::Project(p))
+                    | (Some(Place::Project(p)), Place::NoSection) => Some(Place::Project(p)),
+                    _ => {
+                        return Err(
+                            "edit moves a task to a project or to a section, not both".to_string()
+                        )
+                    }
+                };
+                continue;
+            }
+            _ => return Err(format!("edit does not take {name}")),
+        };
+        plan.update.insert(name.to_string(), set);
+    }
+    Ok(plan)
+}
+
+/// A task read for a change that depends on what it is: from Todoist where
+/// it can be asked, and from the copy `sync` keeps, with the queued changes
+/// made to it, where it cannot, so that a change can be queued offline.
+/// A refusal is said as it is, as a view says one.
+fn look_up(api: &Api, tok: &Token, id: &str, offset: UtcOffset) -> Result<Task, ReqError> {
+    let here = Local::read();
+    match api.get(&format!("/tasks/{id}"), tok, &[]) {
+        Ok(task) => {
+            let tasks = here.applied(normalise(std::slice::from_ref(&task), offset), offset);
+            tasks.into_iter().next().ok_or(ReqError::BadBody("JSONDecodeError"))
+        }
+        Err(error) if passing(&error) => {
+            let copy = here.copy.as_ref().ok_or_else(|| again_error(&error))?;
+            let tasks = here.applied(copy.tasks(offset), offset);
+            tasks.into_iter().find(|t| t.id == id).ok_or(error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The same failure again, which `ReqError` does not derive.
+fn again_error(error: &ReqError) -> ReqError {
+    match error {
+        ReqError::Http(code) => ReqError::Http(*code),
+        ReqError::Unreachable(kind) => ReqError::Unreachable(kind),
+        ReqError::BadBody(kind) => ReqError::BadBody(kind),
+    }
+}
+
+/// Change a task: its words, description, date, deadline, labels, priority,
+/// project or section, any of them at once.
+///
+/// One `item_update` for the fields, then one `item_move` for a project or
+/// a section, the reference's *Update a task* saying moving is not an
+/// update's. Both Sync commands, with UUIDs, sent together and queued
+/// together where Todoist cannot be reached. Only `--section none` reads
+/// the task first, for the project it stays in; everything else is
+/// refused, or sent, from what was given. Text goes on stdin, as `--stdin`'s
+/// JSON, since a process's arguments are anybody's on the machine to read.
+fn cmd_edit(words: &[String], clock: Clock) -> ExitCode {
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    let (id, mut fields, stdin) = match edit_words(words) {
+        Ok(read) => read,
+        Err(why) => return emit::failure(why),
+    };
+    if !task_id_ok(&id) {
+        return emit::failure("edit needs a task id");
+    }
+    if stdin {
+        let read = read_stdin("edit").and_then(|text| stdin_fields(&mut fields, &text));
+        if let Err(why) = read {
+            return emit::failure(why);
+        }
+    }
+    let plan = match edit_plan(&fields) {
+        Ok(plan) => plan,
+        Err(why) => return emit::failure(why),
+    };
+    let api = Api::new();
+    let mut commands = Vec::new();
+    if !plan.update.is_empty() {
+        commands.push(Command::new(
+            "item_update",
+            update_args(&id, Value::Object(plan.update)),
+            "edit",
+            &id,
+        ));
+    }
+    let to = match plan.to {
+        Some(Place::NoSection) => match look_up(&api, &tok, &id, clock.offset) {
+            // In no section already: nothing to move.
+            Ok(task) if task.section_id.is_empty() => None,
+            Ok(task) => Some(serde_json::json!({ "id": id, "project_id": task.project_id })),
+            Err(error) => {
+                return emit::failure(format!("could not read the task: {}", status_error(&error)))
+            }
+        },
+        Some(Place::Project(project)) => {
+            Some(serde_json::json!({ "id": id, "project_id": project }))
+        }
+        Some(Place::Section(section)) => {
+            Some(serde_json::json!({ "id": id, "section_id": section }))
+        }
+        None => None,
+    };
+    if let Some(args) = to {
+        commands.push(Command::new("item_move", args, "edit", &id));
+    }
+    if commands.is_empty() {
+        return emit::success_with("it is in no section");
+    }
+    commit(&tok, commands, "could not edit the task", true, clock.now)
+}
+
+// ── schedule ─────────────────────────────────────────────────────────────────
+
+/// The longest block `schedule` gives a task, in minutes: a day, as long
+/// as Todoist's own apps let a duration be set (its reference's *Tasks*).
+const MAX_BLOCK: i64 = 24 * 60;
+
+/// A start, `YYYY-MM-DDTHH:MM`, or the same with a space for the `T`, on
+/// this machine's clock: `None` for anything else.
+fn block_start(when: &str) -> Option<PrimitiveDateTime> {
+    let when = when.trim().replacen(' ', "T", 1);
+    if when.chars().count() != 16 {
+        return None;
+    }
+    let date = parse_due_date(&when)?;
+    let clock = parse_clock(&format!("{when}:00"))?;
+    Some(PrimitiveDateTime::new(date, clock))
+}
+
+/// The update that puts a task in a block: due at `start`, a floating time
+/// on the person's clock as Todoist's *Due dates* writes one,
+/// `YYYY-MM-DDTHH:MM:SS`, and `minutes` long.
+fn block_body(start: PrimitiveDateTime, minutes: i64) -> Value {
+    serde_json::json!({
+        "due": { "date": format!("{}T{}:00", date_text(start.date()), hh_mm(start.time())) },
+        "duration": { "amount": minutes, "unit": "minute" },
+    })
+}
+
+/// Why `schedule` and `unschedule` leave a repeating task alone: a date
+/// set from a date, its reference says, "does not allow you to create
+/// recurring due dates", so a block would end the repetition.
+const REPEATING_BLOCK: &str = "a repeating task's date is its rule, so it is scheduled in Todoist";
+
+/// Put a task in a time block: due at a start, for so many minutes, what a
+/// calendar draws and drags.
+///
+/// The task is read first, as `postpone` reads it, and a repeating one is
+/// refused. One `item_update`, with a UUID, queued where Todoist cannot be
+/// reached; read from the copy `sync` keeps then, and refused where the
+/// copy does not hold it. The start is a floating time, on whatever clock
+/// the person is on, which is what a block on a calendar means: a task
+/// fixed to a zone becomes floating.
+fn cmd_schedule(task_id: Option<&str>, words: &[String], clock: Clock) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("schedule needs a task id");
+    }
+    let usage = "schedule takes a start, YYYY-MM-DDTHH:MM, and minutes from 1 to 1440";
+    let Some((minutes, when)) = words.split_last() else {
+        return emit::failure(usage);
+    };
+    let minutes = minutes.trim().parse::<i64>().ok().filter(|m| (1..=MAX_BLOCK).contains(m));
+    let (Some(minutes), Some(start)) = (minutes, block_start(&when.join(" "))) else {
+        return emit::failure(usage);
+    };
+    let api = Api::new();
+    let task = match look_up(&api, &tok, task_id, clock.offset) {
+        Ok(task) => task,
+        Err(error) => {
+            return emit::failure(format!("could not read the task: {}", status_error(&error)))
+        }
+    };
+    if task.recurring {
+        return emit::failure(REPEATING_BLOCK);
+    }
+    let update = Command::new(
+        "item_update",
+        update_args(task_id, block_body(start, minutes)),
+        "schedule",
+        task_id,
+    );
+    commit(&tok, vec![update], "could not schedule the task", true, clock.now)
+}
+
+/// The update that takes a task out of its block: due on the day it fell
+/// on, with no time, and no duration. Only what it has is taken: `None`
+/// where it has neither a time nor a duration.
+fn unblock_body(task: &Task) -> Option<Value> {
+    if task.time.is_empty() && task.duration == 0 {
+        return None;
+    }
+    let mut body = serde_json::json!({ "duration": null });
+    if !task.time.is_empty() {
+        body["due"] = serde_json::json!({ "date": task.day });
+    }
+    Some(body)
+}
+
+/// Take a task out of its time block: its day kept, its time and duration
+/// taken away. The day is the one it falls on by this machine's clock, as
+/// `day` says, a time fixed to a zone among them.
+///
+/// Read first, as `schedule` reads it; a repeating task refused; one with
+/// neither a time nor a duration sent nothing, `{"ok": true, "message":
+/// "it has no time"}`.
+fn cmd_unschedule(task_id: Option<&str>, clock: Clock) -> ExitCode {
+    let task_id = task_id.unwrap_or("").trim();
+    let Some(tok) = token() else {
+        return emit::failure("no token configured");
+    };
+    if !task_id_ok(task_id) {
+        return emit::failure("unschedule needs a task id");
+    }
+    let api = Api::new();
+    let task = match look_up(&api, &tok, task_id, clock.offset) {
+        Ok(task) => task,
+        Err(error) => {
+            return emit::failure(format!("could not read the task: {}", status_error(&error)))
+        }
+    };
+    if task.recurring {
+        return emit::failure(REPEATING_BLOCK);
+    }
+    let Some(body) = unblock_body(&task) else {
+        return emit::success_with("it has no time");
+    };
+    let update = Command::new("item_update", update_args(task_id, body), "unschedule", task_id);
+    commit(&tok, vec![update], "could not unschedule the task", true, clock.now)
 }
 
 // ── check ────────────────────────────────────────────────────────────────────
@@ -2318,14 +4288,14 @@ fn main() -> ExitCode {
         // One argument in every call site, but joined the way the Python's
         // `" ".join(args.task_id)` was, so a shell caller that forgot to quote
         // still gets the text it typed.
-        "complete" => cmd_complete(args.positional(0)),
+        "complete" => cmd_complete(args.positional(0), clock),
         "add" => cmd_add(&args.rest().join(" "), args.value("project")),
         "search" => cmd_search(&args.rest().join(" "), clock),
         "check" => cmd_check(clock),
         "upcoming" => cmd_upcoming(args.positional_number(0, 7), clock),
         "project" => cmd_project(args.positional(0), clock),
         "projects" => cmd_projects(clock),
-        "reopen" => cmd_reopen(args.positional(0)),
+        "reopen" => cmd_reopen(args.positional(0), clock),
         // The words after the id, joined, so that `postpone <id> next week`
         // reads as it is typed.
         "postpone" => cmd_postpone(args.positional(0), &after_the_id(&args), clock),
@@ -2334,18 +4304,54 @@ fn main() -> ExitCode {
         "calendar" => cmd_calendar(args.positional_number(0, CALENDAR_DAYS), clock),
         // Joined as postpone's are, so that a level with a word after it is
         // no level and is refused, rather than set with the word dropped.
-        "priority" => cmd_priority(args.positional(0), &after_the_id(&args)),
+        "priority" => cmd_priority(args.positional(0), &after_the_id(&args), clock),
         "review" => cmd_review(clock),
         // From argv as typed, not from `args`: `subtask_args` says why.
         "subtask" => cmd_subtask(&subtask_args(&after_the_verb(cli::argv_lossy())), clock),
-        "delete" => cmd_delete(args.positional(0)),
+        "delete" => cmd_delete(args.positional(0), clock),
+        // From argv as typed, as `subtask`'s are: a field takes the word
+        // after it whatever it is, a leading dash among it.
+        "edit" => cmd_edit(&after_the_verb(cli::argv_lossy()), clock),
+        "comments" => cmd_comments(args.positional(0), clock),
+        "comment" => cmd_comment(args.positional(0), args.rest().get(1..).unwrap_or(&[]), clock),
+        "labels" => cmd_labels(clock),
+        "sections" => cmd_sections(args.positional(0), clock),
+        // From argv as typed: a query's words are Todoist's to read, and
+        // `Args` would take one that begins `--` for a flag and drop it.
+        "filter" => cmd_filter(&after_the_verb(cli::argv_lossy()).join(" "), clock),
+        "schedule" => cmd_schedule(args.positional(0), args.rest().get(1..).unwrap_or(&[]), clock),
+        "unschedule" => cmd_unschedule(args.positional(0), clock),
+        "sync" => cmd_sync(clock),
         other => emit::unknown_command(
             &args.program,
             other,
             &[
-                "status", "complete", "check", "add", "search", "upcoming", "project", "projects",
-                "reopen", "postpone", "due-soon", "matrix", "calendar", "priority", "review",
-                "subtask", "delete",
+                "status",
+                "complete",
+                "check",
+                "add",
+                "search",
+                "upcoming",
+                "project",
+                "projects",
+                "reopen",
+                "postpone",
+                "due-soon",
+                "matrix",
+                "calendar",
+                "priority",
+                "review",
+                "subtask",
+                "delete",
+                "edit",
+                "comments",
+                "comment",
+                "labels",
+                "sections",
+                "filter",
+                "schedule",
+                "unschedule",
+                "sync",
             ],
         ),
     }
@@ -2443,24 +4449,32 @@ mod tests {
     }
 
     #[test]
-    fn a_close_that_fails_is_asked_once() {
+    fn a_close_that_fails_is_sent_once_and_kept_unless_todoist_refused_it() {
         for failure in failures() {
+            let mut queue = vec![Command::new(
+                "item_close",
+                serde_json::json!({ "id": "6X7rM8997g3RQmvh" }),
+                "complete",
+                "6X7rM8997g3RQmvh",
+            )];
             let mut asked = Vec::new();
-            let expected = format!("{failure:?}");
-            let got = close_task_with("6X7rM8997g3RQmvh", |path| {
-                asked.push(path.to_string());
-                Err(match &failure {
-                    ReqError::Http(c) => ReqError::Http(*c),
-                    ReqError::Unreachable(k) => ReqError::Unreachable(k),
-                    ReqError::BadBody(k) => ReqError::BadBody(k),
-                })
+            let replayed = replay(&mut queue, |batch| {
+                asked.push(batch.to_vec());
+                Err(again(&failure))
             });
-            assert_eq!(asked, vec!["/tasks/6X7rM8997g3RQmvh/close".to_string()], "{expected}");
-            assert!(got.is_err(), "{expected} closed the task");
+            assert_eq!(asked.len(), 1, "{failure:?}");
+            assert_eq!(asked[0][0]["type"], "item_close", "{failure:?}");
+            assert_eq!(asked[0][0]["args"], serde_json::json!({ "id": "6X7rM8997g3RQmvh" }));
+            // A 404 is the request refused, which ran nothing: dropped, and
+            // said. Every other failure may have run it, or can be put
+            // right, and keeps it.
+            let refused = matches!(failure, ReqError::Http(404));
+            assert_eq!(queue.is_empty(), refused, "{failure:?}");
+            assert_eq!(replayed.dropped.len(), usize::from(refused), "{failure:?}");
         }
     }
 
-    /// The seams above count what `fetch_tasks_with` and `close_task_with` ask,
+    /// The seams above count what `fetch_tasks_with` and `replay` ask,
     /// and not what their callers might ask beside them; this reads the code
     /// for a second host anywhere in it. Comment lines are dropped first, as
     /// the tree's greps over code drop them, since the comments name rest/v2 to
@@ -2671,6 +4685,8 @@ mod tests {
                 project_id: "ignored".into(),
                 parent_id: "8485093700".into(),
                 added: "2026-08-20".into(),
+                description: "ignored".into(),
+                ..Task::default()
             }]
         );
     }
@@ -2807,7 +4823,10 @@ mod tests {
         let text = serde_json::to_string(&Status::default()).expect("a plain struct");
         assert_eq!(
             text,
-            r#"{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"cached_at":""}"#
+            concat!(
+                r#"{"configured":false,"count":0,"overdue":0,"tasks":[],"error":"","stale":false,"#,
+                r#""cached_at":"","offline":false,"synced_at":"","queued":0}"#
+            )
         );
     }
 
@@ -2816,7 +4835,12 @@ mod tests {
         let text = serde_json::to_string(&Task::default()).expect("a plain struct");
         assert_eq!(
             text,
-            r#"{"id":"","content":"","priority":0,"due":"","url":"","day":"","time":"","recurring":false,"project_id":"","parent_id":"","added":""}"#
+            concat!(
+                r#"{"id":"","content":"","priority":0,"due":"","url":"","day":"","time":"","#,
+                r#""recurring":false,"project_id":"","parent_id":"","added":"","description":"","#,
+                r#""labels":[],"section_id":"","recurrence":"","duration":0,"deadline":"","#,
+                r#""comment_count":0}"#
+            )
         );
     }
 
@@ -3040,7 +5064,10 @@ mod tests {
         );
         assert_eq!(
             serde_json::to_string(&Projects::default()).expect("a plain struct"),
-            r#"{"configured":false,"projects":[],"error":"","stale":false,"cached_at":""}"#
+            concat!(
+                r#"{"configured":false,"projects":[],"error":"","stale":false,"cached_at":"","#,
+                r#""offline":false,"synced_at":""}"#
+            )
         );
     }
 
@@ -3517,26 +5544,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_delete_is_one_request_for_the_task_and_a_failure_is_asked_once() {
-        let mut asked = Vec::new();
-        let got = delete_task_with("6X7rM8997g3RQmvh", |path| {
-            asked.push(path.to_string());
-            Ok(())
-        });
-        assert!(got.is_ok());
-        assert_eq!(asked, ["/tasks/6X7rM8997g3RQmvh"]);
-        for failure in failures() {
-            let mut asked = 0;
-            let got = delete_task_with("6X7rM8997g3RQmvh", |_| {
-                asked += 1;
-                Err(again(&failure))
-            });
-            assert_eq!(asked, 1, "{failure:?}");
-            assert!(got.is_err_and(|e| same_failure(&e, &failure)), "{failure:?}");
-        }
-    }
-
     // ── due soon ─────────────────────────────────────────────────────────────
 
     #[test]
@@ -3849,5 +5856,695 @@ mod tests {
         assert!(report.contains(
             "  then:  install -m600 /dev/null /home/someone/.config/quickshell/todoist-token"
         ));
+    }
+
+    // ── the queue ────────────────────────────────────────────────────────────
+
+    fn close(id: &str) -> Command {
+        Command::new("item_close", serde_json::json!({ "id": id }), "complete", id)
+    }
+
+    /// An answer that says `ok` of every command in `batch`, and gives each
+    /// one that makes something a real id.
+    fn all_ok(batch: &[Value]) -> Value {
+        let mut status = serde_json::Map::new();
+        let mut made = serde_json::Map::new();
+        for command in batch {
+            status.insert(text_of(command.get("uuid")), Value::from("ok"));
+            if let Some(temp) = command.get("temp_id") {
+                made.insert(
+                    text_of(Some(temp)),
+                    Value::from(format!("real-{}", text_of(Some(temp)))),
+                );
+            }
+        }
+        serde_json::json!({ "sync_status": status, "temp_id_mapping": made })
+    }
+
+    #[test]
+    fn a_uuid_is_version_4_and_never_the_same_twice() {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..2000 {
+            let uuid = new_uuid();
+            let parts: Vec<&str> = uuid.split('-').collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                [8, 4, 4, 4, 12],
+                "{uuid}"
+            );
+            assert!(uuid
+                .bytes()
+                .all(|b| b == b'-' || b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+            assert!(parts[2].starts_with('4'), "{uuid}");
+            assert!("89ab".contains(&parts[3][..1]), "{uuid}");
+            assert!(seen.insert(uuid));
+        }
+    }
+
+    #[test]
+    fn a_command_is_sent_as_todoist_reads_it_and_nothing_of_this_programs() {
+        let plain = close("t1");
+        let wire = plain.wire();
+        assert_eq!(wire.as_object().map(|o| o.len()), Some(3));
+        assert_eq!(wire["type"], "item_close");
+        assert_eq!(wire["uuid"], Value::from(plain.uuid.clone()));
+        assert_eq!(wire["args"], serde_json::json!({ "id": "t1" }));
+        let made =
+            Command::making("note_add", serde_json::json!({ "item_id": "t1" }), "comment", "t1");
+        assert_eq!(made.wire()["temp_id"], Value::from(made.temp_id.clone()));
+        assert_ne!(made.temp_id, made.uuid);
+        // Kept, the verb and the task are kept with it, for a refusal's report.
+        let kept: Command =
+            serde_json::from_str(&serde_json::to_string(&made).expect("json")).expect("a command");
+        assert_eq!(kept, made);
+        assert_eq!(
+            update_args("t1", serde_json::json!({ "priority": 4, "content": "x" })),
+            serde_json::json!({ "id": "t1", "priority": 4, "content": "x" })
+        );
+    }
+
+    #[test]
+    fn the_queue_is_sent_in_order_a_hundred_at_a_time() {
+        let mut queue: Vec<Command> = (0..250).map(|n| close(&format!("t{n}"))).collect();
+        let order: Vec<String> = queue.iter().map(|c| c.uuid.clone()).collect();
+        let mut sent = Vec::new();
+        let replayed = replay(&mut queue, |batch| {
+            sent.push(batch.iter().map(|c| text_of(c.get("uuid"))).collect::<Vec<_>>());
+            Ok(all_ok(batch))
+        });
+        assert_eq!(sent.iter().map(Vec::len).collect::<Vec<_>>(), [100, 100, 50]);
+        assert_eq!(sent.concat(), order);
+        assert_eq!(replayed.done, order);
+        assert!(queue.is_empty() && replayed.failure.is_none() && replayed.dropped.is_empty());
+    }
+
+    #[test]
+    fn a_batch_is_held_to_half_a_mebibyte_and_never_to_none() {
+        let long = "x".repeat(15000);
+        let queue: Vec<Command> = (0..60)
+            .map(|_| {
+                Command::making(
+                    "note_add",
+                    serde_json::json!({ "item_id": "t1", "content": long }),
+                    "comment",
+                    "t1",
+                )
+            })
+            .collect();
+        let take = batch_len(&queue);
+        assert!(take > 1 && take < 60, "{take}");
+        let bytes: usize = queue[..take].iter().map(|c| c.wire().to_string().len()).sum();
+        assert!(bytes <= BATCH_BYTES, "{bytes}");
+        let huge = Command::making(
+            "note_add",
+            serde_json::json!({ "content": "y".repeat(BATCH_BYTES * 2) }),
+            "comment",
+            "t1",
+        );
+        assert_eq!(batch_len(&[huge]), 1);
+    }
+
+    #[test]
+    fn what_todoist_did_not_answer_stays_queued_in_order_and_nothing_after_it_is_sent() {
+        let mut queue: Vec<Command> = (0..3).map(|n| close(&format!("t{n}"))).collect();
+        let order: Vec<String> = queue.iter().map(|c| c.uuid.clone()).collect();
+        let replayed = replay(&mut queue, |batch| {
+            let mut answer = all_ok(batch);
+            answer["sync_status"].as_object_mut().expect("a map").remove(&order[1]);
+            Ok(answer)
+        });
+        assert_eq!(replayed.done, [order[0].clone(), order[2].clone()]);
+        assert_eq!(queue.iter().map(|c| c.uuid.clone()).collect::<Vec<_>>(), [order[1].clone()]);
+        assert!(replayed.failure.is_some());
+        let mut queue: Vec<Command> = (0..150).map(|n| close(&format!("t{n}"))).collect();
+        let mut asked = 0;
+        let replayed = replay(&mut queue, |_| {
+            asked += 1;
+            Ok(serde_json::json!({ "sync_token": "x" }))
+        });
+        assert_eq!(
+            (asked, queue.len()),
+            (1, 150),
+            "an answer with no sync_status keeps every command"
+        );
+        assert!(matches!(replayed.failure, Some(ReqError::BadBody(_))));
+    }
+
+    #[test]
+    fn a_refused_command_is_dropped_with_todoists_tag_and_the_rest_go_on() {
+        let mut queue = vec![close("t1"), close("t2"), close("t3")];
+        let refused = queue[1].uuid.clone();
+        let replayed = replay(&mut queue, |batch| {
+            let mut answer = all_ok(batch);
+            answer["sync_status"][&refused] = serde_json::json!({
+                "error_tag": "ITEM_NOT_FOUND", "error_code": 22, "error": "Task not found: t2's secret title"
+            });
+            Ok(answer)
+        });
+        assert!(queue.is_empty());
+        assert_eq!(replayed.done.len(), 2);
+        assert_eq!(replayed.dropped.len(), 1);
+        assert_eq!(replayed.dropped[0].0.task_id, "t2");
+        assert_eq!(replayed.dropped[0].1, "refused (ITEM_NOT_FOUND)");
+        assert_eq!(refusal(&serde_json::json!({ "error_code": 20 })), "refused (error 20)");
+        assert_eq!(refusal(&serde_json::json!({ "error_tag": "a b\"<x>\nY_1" })), "refused (Y_1)");
+        assert_eq!(refusal(&Value::from("not ok")), "refused");
+        assert_eq!(refusal(&serde_json::json!({})), "refused");
+    }
+
+    #[test]
+    fn a_request_refused_whole_drops_its_batch_and_a_refused_token_or_no_answer_keeps_it() {
+        for code in [400, 404, 410, 413] {
+            let mut queue: Vec<Command> = (0..150).map(|n| close(&format!("t{n}"))).collect();
+            let mut asked = 0;
+            let replayed = replay(&mut queue, |batch| {
+                asked += 1;
+                if asked == 1 {
+                    Err(ReqError::Http(code))
+                } else {
+                    Ok(all_ok(batch))
+                }
+            });
+            assert_eq!(
+                (asked, replayed.dropped.len(), replayed.done.len()),
+                (2, 100, 50),
+                "{code}"
+            );
+            assert!(queue.is_empty() && replayed.failure.is_none(), "{code}");
+            assert_eq!(replayed.dropped[0].1, format!("http {code}"));
+        }
+        for failure in [
+            ReqError::Http(401),
+            ReqError::Http(403),
+            ReqError::Http(429),
+            ReqError::Http(500),
+            ReqError::Http(503),
+            ReqError::Unreachable("URLError"),
+            ReqError::Unreachable("TimeoutError"),
+            ReqError::BadBody("IncompleteRead"),
+        ] {
+            let mut queue: Vec<Command> = (0..150).map(|n| close(&format!("t{n}"))).collect();
+            let mut asked = 0;
+            let replayed = replay(&mut queue, |_| {
+                asked += 1;
+                Err(again(&failure))
+            });
+            assert_eq!((asked, queue.len()), (1, 150), "{failure:?}");
+            assert!(replayed.dropped.is_empty() && replayed.done.is_empty(), "{failure:?}");
+            assert!(replayed.failure.is_some_and(|f| same_failure(&f, &failure)), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn a_change_is_done_queued_or_refused_and_only_queued_where_it_was_kept() {
+        let made = Command::making(
+            "note_add",
+            serde_json::json!({ "item_id": "t1", "content": "x" }),
+            "comment",
+            "t1",
+        );
+        let mut queue = vec![close("t0"), made.clone()];
+        let (got, earlier) =
+            settle(&mut queue, std::slice::from_ref(&made), true, |batch| Ok(all_ok(batch)));
+        assert_eq!(
+            got,
+            Committed::Done { made: Some(format!("real-{}", made.temp_id)), earlier: 0 }
+        );
+        assert!(earlier.is_empty() && queue.is_empty());
+
+        let ours = close("t1");
+        let mut queue = vec![ours.clone()];
+        let (got, _) = settle(&mut queue, std::slice::from_ref(&ours), true, |_| {
+            Err(ReqError::Unreachable("URLError"))
+        });
+        assert_eq!(got, Committed::Queued);
+        assert_eq!(queue, std::slice::from_ref(&ours));
+
+        let mut queue = vec![ours.clone()];
+        let (got, _) = settle(&mut queue, std::slice::from_ref(&ours), false, |_| {
+            Err(ReqError::Unreachable("URLError"))
+        });
+        assert_eq!(got, Committed::Refused("unreachable".to_string()));
+        assert!(queue.is_empty(), "a change that was never written down is not queued");
+
+        let earlier_one = close("t0");
+        let mut queue = vec![earlier_one.clone(), ours.clone()];
+        let (got, _) =
+            settle(&mut queue, std::slice::from_ref(&ours), true, |_| Err(ReqError::Http(401)));
+        assert_eq!(got, Committed::Refused("unauthorised".to_string()));
+        assert_eq!(
+            queue,
+            std::slice::from_ref(&earlier_one),
+            "a refused token takes this change out, and keeps the rest"
+        );
+
+        let mut queue = vec![earlier_one.clone(), ours.clone()];
+        let refused = earlier_one.uuid.clone();
+        let (got, earlier) = settle(&mut queue, std::slice::from_ref(&ours), true, |batch| {
+            let mut answer = all_ok(batch);
+            answer["sync_status"][&refused] = serde_json::json!({ "error_tag": "ITEM_NOT_FOUND" });
+            Ok(answer)
+        });
+        assert_eq!(got, Committed::Done { made: None, earlier: 1 });
+        assert_eq!(earlier[0].0, earlier_one);
+
+        let update = Command::new("item_update", serde_json::json!({ "id": "t1" }), "edit", "t1");
+        let to = Command::new("item_move", serde_json::json!({ "id": "t1" }), "edit", "t1");
+        let ours = [update.clone(), to.clone()];
+        let mut queue = ours.to_vec();
+        let (got, earlier) = settle(&mut queue, &ours, true, |batch| {
+            let mut answer = all_ok(batch);
+            answer["sync_status"][&to.uuid] =
+                serde_json::json!({ "error_tag": "INVALID_ARGUMENT_VALUE" });
+            Ok(answer)
+        });
+        assert_eq!(
+            got,
+            Committed::Refused(
+                "refused (INVALID_ARGUMENT_VALUE), though 1 of its 2 changes were made".to_string()
+            )
+        );
+        assert!(earlier.is_empty() && queue.is_empty());
+    }
+
+    // ── the copy ─────────────────────────────────────────────────────────────
+
+    fn at(unix: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(unix).expect("a moment")
+    }
+
+    #[test]
+    fn a_full_sync_replaces_the_copy_and_an_incremental_one_changes_it() {
+        let mut copy = Synced::default();
+        copy.items.insert("old".into(), serde_json::json!({ "id": "old" }));
+        let full = serde_json::json!({
+            "sync_token": "t1", "full_sync": true,
+            "items": [{ "id": "a", "content": "one" }, { "id": "b", "content": "two" }, { "content": "no id" }],
+            "projects": [{ "id": "p1", "name": "Home" }, { "id": "p2", "name": "Gone", "is_archived": true }],
+            "notes": [{ "id": "n1", "item_id": "a" }],
+        });
+        merge(&mut copy, &full, at(1_800_000_000)).expect("merged");
+        assert_eq!(copy.items.keys().collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(copy.projects.keys().collect::<Vec<_>>(), ["p1"]);
+        assert_eq!((copy.sync_token.as_str(), copy.synced_unix), ("t1", 1_800_000_000));
+        let since = serde_json::json!({
+            "sync_token": "t2", "full_sync": false,
+            "items": [{ "id": "a", "checked": true }, { "id": "b", "content": "changed" },
+                      { "id": "c", "content": "new" }, { "id": "d", "is_deleted": true }],
+            "notes": [{ "id": "n1", "is_deleted": true }],
+            "sections": [{ "id": "s1", "is_archived": false, "name": "kept" }, { "id": "s2", "is_archived": true }],
+        });
+        merge(&mut copy, &since, at(1_800_000_060)).expect("merged");
+        assert_eq!(copy.items.keys().collect::<Vec<_>>(), ["b", "c"]);
+        assert_eq!(copy.items["b"]["content"], "changed");
+        assert!(copy.notes.is_empty());
+        assert_eq!(
+            copy.projects.keys().collect::<Vec<_>>(),
+            ["p1"],
+            "what an increment does not name stays"
+        );
+        assert_eq!(copy.sections.keys().collect::<Vec<_>>(), ["s1"]);
+        assert_eq!(copy.sync_token, "t2");
+        let before = copy.clone();
+        let no_token = serde_json::json!({ "full_sync": true, "items": [] });
+        assert!(merge(&mut copy, &no_token, at(1_800_000_120)).is_err());
+        assert_eq!((copy.items.len(), copy.sync_token.as_str()), (before.items.len(), "t2"));
+    }
+
+    #[test]
+    fn a_resource_is_listed_in_todoists_order() {
+        let mut copy = Synced::default();
+        for (id, key, order, name) in [
+            ("a", "", 2, "B"),
+            ("b", "", 1, "Z"),
+            ("c", "a1", 0, "C"),
+            ("d", "a0", 0, "D"),
+            ("e", "", 1, "A"),
+        ] {
+            let mut v = serde_json::json!({ "id": id, "child_order": order, "name": name });
+            if !key.is_empty() {
+                v["order_key"] = Value::from(key);
+            }
+            copy.projects.insert(id.into(), v);
+        }
+        let ids: Vec<String> =
+            copy.listed(&copy.projects).iter().map(|v| text_of(v.get("id"))).collect();
+        assert_eq!(ids, ["e", "b", "a", "d", "c"]);
+    }
+
+    #[test]
+    fn the_queued_changes_are_made_to_the_tasks_as_todoist_will_make_them() {
+        let mut repeating = task("2026-12-20", 1, "water");
+        repeating.id = "r".into();
+        repeating.recurring = true;
+        let mut child = task("", 1, "step");
+        child.id = "kid".into();
+        child.parent_id = "gone".into();
+        let mut gone = task("2026-12-20", 1, "gone");
+        gone.id = "gone".into();
+        let mut edited = task("2026-12-20T09:00:00", 1, "old");
+        edited.id = "e".into();
+        edited.duration = 30;
+        edited.labels = vec!["x".into()];
+        let tasks = vec![repeating, child, gone, edited];
+        let queue = vec![
+            close("r"),
+            Command::new("item_delete", serde_json::json!({ "id": "gone" }), "delete", "gone"),
+            Command::new(
+                "item_update",
+                serde_json::json!({ "id": "e", "content": "new", "description": "d", "priority": 4,
+                                    "labels": ["a", "b"], "deadline": { "date": "2026-12-31" },
+                                    "duration": null, "due": { "date": "2026-12-22T08:15:00" } }),
+                "edit",
+                "e",
+            ),
+            Command::new(
+                "item_move",
+                serde_json::json!({ "id": "e", "section_id": "s9" }),
+                "edit",
+                "e",
+            ),
+            Command::making(
+                "note_add",
+                serde_json::json!({ "item_id": "e", "content": "c" }),
+                "comment",
+                "e",
+            ),
+        ];
+        let got = overlay(tasks.clone(), &queue, UtcOffset::UTC);
+        assert_eq!(got.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["r", "e"]);
+        let e = &got[1];
+        assert_eq!((e.content.as_str(), e.description.as_str(), e.priority), ("new", "d", 4));
+        assert_eq!(e.labels, ["a", "b"]);
+        assert_eq!((e.deadline.as_str(), e.duration), ("2026-12-31", 0));
+        assert_eq!(
+            (e.day.as_str(), e.time.as_str(), e.due.as_str()),
+            ("2026-12-22", "08:15", "2026-12-22T08:15:00")
+        );
+        assert_eq!((e.section_id.as_str(), e.comment_count), ("s9", 1));
+
+        let words = Command::new(
+            "item_update",
+            serde_json::json!({ "id": "e", "due": { "string": "every monday", "lang": "en" }, "deadline": null }),
+            "edit",
+            "e",
+        );
+        let kept = overlay(tasks.clone(), &[words], UtcOffset::UTC);
+        assert_eq!(
+            kept[3].day, "2026-12-20",
+            "words are Todoist's to read, and the date stays until a sync"
+        );
+        let none =
+            Command::new("item_update", serde_json::json!({ "id": "e", "due": null }), "edit", "e");
+        let cleared = overlay(tasks.clone(), &[none], UtcOffset::UTC);
+        assert_eq!(
+            (cleared[3].due.as_str(), cleared[3].day.as_str(), cleared[3].time.as_str()),
+            ("", "", "")
+        );
+        let moved = Command::new(
+            "item_move",
+            serde_json::json!({ "id": "e", "project_id": "p2" }),
+            "edit",
+            "e",
+        );
+        let mut sectioned = tasks.clone();
+        sectioned[3].section_id = "s1".into();
+        let moved = overlay(sectioned, &[moved], UtcOffset::UTC);
+        assert_eq!((moved[3].project_id.as_str(), moved[3].section_id.as_str()), ("p2", ""));
+        assert_eq!(overlay(tasks.clone(), &[], UtcOffset::UTC), tasks);
+    }
+
+    #[test]
+    fn a_task_reads_its_description_labels_section_rule_duration_and_deadline() {
+        let raw = serde_json::json!([
+            { "id": "a", "description": "why", "labels": ["one", 2, "", null], "section_id": "s1",
+              "due": { "date": "2026-12-20", "string": "every day", "is_recurring": true },
+              "duration": { "amount": 90, "unit": "minute" }, "deadline": { "date": "2026-12-31", "lang": "en" } },
+            { "id": "b", "due": { "date": "2026-12-20", "string": "20 Dec", "is_recurring": false },
+              "duration": { "amount": "2", "unit": "day" }, "deadline": { "date": "2026-12-31T10:00:00" } },
+            { "id": "c", "labels": null, "section_id": null, "duration": { "amount": 0, "unit": "minute" },
+              "deadline": { "date": "soon" } },
+            { "id": "d", "duration": { "amount": 5, "unit": "week" }, "deadline": null },
+            { "id": "e", "duration": { "amount": i64::MAX, "unit": "day" } },
+        ]);
+        let tasks = normalise(raw.as_array().expect("a list"), UtcOffset::UTC);
+        let a = &tasks[0];
+        assert_eq!((a.description.as_str(), a.section_id.as_str()), ("why", "s1"));
+        assert_eq!(a.labels, ["one", "2"]);
+        assert_eq!(
+            (a.recurrence.as_str(), a.duration, a.deadline.as_str()),
+            ("every day", 90, "2026-12-31")
+        );
+        assert_eq!(
+            (tasks[1].recurrence.as_str(), tasks[1].duration, tasks[1].deadline.as_str()),
+            ("", 2880, "2026-12-31")
+        );
+        assert_eq!(
+            (tasks[2].labels.len(), tasks[2].duration, tasks[2].deadline.as_str()),
+            (0, 0, "")
+        );
+        assert_eq!((tasks[3].duration, tasks[4].duration), (0, 0));
+        assert!(
+            tasks.iter().all(|t| t.comment_count == 0),
+            "Todoist's own count is deprecated, and not read"
+        );
+    }
+
+    #[test]
+    fn the_moment_a_view_was_read_is_read_back_from_its_cached_at() {
+        for (hours, minutes) in [(0, 0), (10, 0), (-10, 0), (5, 30), (-3, -30)] {
+            let offset = UtcOffset::from_hms(hours, minutes, 0).expect("an offset");
+            let moment = at(1_800_000_007).to_offset(offset);
+            assert_eq!(unix_of(&rfc3339(moment)), Some(1_800_000_007), "{offset}");
+        }
+        for text in [
+            "",
+            "2026-12-04",
+            "2026-12-04T09:30:00Z",
+            "2026-12-04T09:30:00+1000",
+            "2026-13-04T09:30:00+10:00",
+            "2026-12-04T09:30:00+1x:00",
+        ] {
+            assert_eq!(unix_of(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn whats_gone_from_an_increment_is_deleted_completed_or_archived() {
+        assert!(gone("items", &serde_json::json!({ "is_deleted": true })));
+        assert!(gone("items", &serde_json::json!({ "checked": true })));
+        assert!(!gone("items", &serde_json::json!({ "checked": false, "is_archived": true })));
+        assert!(gone("projects", &serde_json::json!({ "is_archived": true })));
+        assert!(gone("sections", &serde_json::json!({ "is_archived": true })));
+        assert!(!gone("labels", &serde_json::json!({ "checked": true })));
+        assert!(gone("notes", &serde_json::json!({ "is_deleted": true })));
+    }
+
+    #[test]
+    fn a_querys_file_is_named_by_its_hash() {
+        assert_eq!(fnv1a(""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a("a"), 0xaf63_dc4c_8601_ec8c);
+        assert_ne!(fnv1a("#Work"), fnv1a("#work"));
+    }
+
+    // ── edit and schedule ────────────────────────────────────────────────────
+
+    fn fields_of(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    #[test]
+    fn edit_reads_its_words_in_the_order_typed() {
+        let (id, fields, stdin) = edit_words(&words(&[
+            "t1",
+            "--content",
+            "-x",
+            "--due=every monday 9am",
+            "--labels",
+            "a,b",
+            "--stdin",
+        ]))
+        .expect("read");
+        assert_eq!((id.as_str(), stdin), ("t1", true));
+        assert_eq!(
+            fields,
+            fields_of(&[
+                ("content", Value::from("-x")),
+                ("due", Value::from("every monday 9am")),
+                ("labels", Value::from("a,b")),
+            ])
+        );
+        let (_, fields, _) = edit_words(&words(&["--content", "--priority", "t1"])).expect("read");
+        assert_eq!(
+            fields["content"], "--priority",
+            "a field takes the word after it, whatever it is"
+        );
+        let (_, fields, _) = edit_words(&words(&["t1", "--description="])).expect("read");
+        assert_eq!(fields["description"], "");
+        for (given, why) in [
+            (&["t1", "--content", "a", "--content=b"][..], "edit was given --content twice"),
+            (&["t1", "--title", "x"][..], "edit does not take --title"),
+            (&["t1", "--content"][..], "edit's --content needs a value"),
+            (&["t1", "t2"][..], "edit takes one task id; its words go in --content, or on stdin"),
+            (&["t1", "--", "x"][..], "edit does not take --"),
+        ] {
+            assert_eq!(edit_words(&words(given)).err().as_deref(), Some(why), "{given:?}");
+        }
+        assert_eq!(edit_words(&[]).expect("read").0, "");
+    }
+
+    #[test]
+    fn edits_stdin_is_a_json_object_beside_the_flags() {
+        let mut fields = fields_of(&[("content", Value::from("x"))]);
+        stdin_fields(
+            &mut fields,
+            r#"{"due": null, "labels": null, "priority": 1, "description": "d\n"}"#,
+        )
+        .expect("read");
+        assert_eq!(fields["due"], "none");
+        assert_eq!(fields["labels"], "none");
+        assert_eq!(fields["priority"], 1);
+        for (text, why) in [
+            ("[]", "edit's stdin is a JSON object of the fields to change"),
+            ("", "edit's stdin is a JSON object of the fields to change"),
+            (r#"{"content": "y"}"#, "edit was given content twice"),
+            (r#"{"id": "t2"}"#, "edit's stdin does not take id"),
+        ] {
+            let mut fields = fields_of(&[("content", Value::from("x"))]);
+            assert_eq!(stdin_fields(&mut fields, text).err().as_deref(), Some(why), "{text}");
+        }
+    }
+
+    #[test]
+    fn edits_fields_are_read_as_todoist_takes_them() {
+        let plan = edit_plan(&fields_of(&[
+            ("content", Value::from("  call  ")),
+            ("description", Value::from("")),
+            ("due", Value::from("every monday 9am")),
+            ("deadline", Value::from("2026-12-31")),
+            ("labels", Value::from(" a, b ,a")),
+            ("priority", Value::from("P1")),
+        ]))
+        .expect("a plan");
+        assert_eq!(
+            Value::Object(plan.update),
+            serde_json::json!({
+                "content": "call", "description": "", "due": { "string": "every monday 9am", "lang": "en" },
+                "deadline": { "date": "2026-12-31" }, "labels": ["a", "b"], "priority": 4,
+            })
+        );
+        assert_eq!(plan.to, None);
+        let none = edit_plan(&fields_of(&[
+            ("due", Value::from("None")),
+            ("deadline", Value::from("NONE")),
+            ("labels", Value::from("none")),
+        ]))
+        .expect("a plan");
+        assert_eq!(
+            Value::Object(none.update),
+            serde_json::json!({ "due": null, "deadline": null, "labels": [] })
+        );
+        let listed = edit_plan(&fields_of(&[
+            ("labels", serde_json::json!(["a b", "c"])),
+            ("priority", Value::from(2)),
+        ]))
+        .expect("a plan");
+        assert_eq!(
+            Value::Object(listed.update),
+            serde_json::json!({ "labels": ["a b", "c"], "priority": 3 })
+        );
+        let emptied = edit_plan(&fields_of(&[("labels", serde_json::json!([]))])).expect("a plan");
+        assert_eq!(
+            Value::Object(emptied.update),
+            serde_json::json!({ "labels": [] }),
+            "an empty list is none"
+        );
+        for (pairs, to) in [
+            (vec![("project", "p1")], Some(Place::Project("p1".into()))),
+            (vec![("section", "s1")], Some(Place::Section("s1".into()))),
+            (vec![("section", "none")], Some(Place::NoSection)),
+            (vec![("section", "none"), ("project", "p1")], Some(Place::Project("p1".into()))),
+        ] {
+            let pairs: Vec<(&str, Value)> =
+                pairs.iter().map(|(k, v)| (*k, Value::from(*v))).collect();
+            let plan = edit_plan(&fields_of(&pairs)).expect("a plan");
+            assert_eq!(plan.to, to, "{pairs:?}");
+            assert!(plan.update.is_empty());
+        }
+        for (pairs, why) in [
+            (vec![], "edit needs something to change"),
+            (vec![("content", Value::from(" "))], "edit's content cannot be empty"),
+            (vec![("content", Value::from(3))], "edit's content is text"),
+            (
+                vec![("due", Value::from(""))],
+                "edit's due takes words Todoist reads as a date, or none",
+            ),
+            (
+                vec![("due", Value::from("x".repeat(256)))],
+                "edit's due takes words Todoist reads as a date, or none",
+            ),
+            (
+                vec![("deadline", Value::from("2026-2-3"))],
+                "edit's deadline takes YYYY-MM-DD, or none",
+            ),
+            (
+                vec![("deadline", Value::from("2026-12-31T10:00"))],
+                "edit's deadline takes YYYY-MM-DD, or none",
+            ),
+            (
+                vec![("labels", Value::from("a,"))],
+                "edit's labels are names split by commas, or none",
+            ),
+            (vec![("labels", serde_json::json!(["a", 1]))], "edit's labels are names"),
+            (
+                vec![("priority", Value::from("p0"))],
+                "edit's priority takes 1, 2, 3 or 4, or p1 to p4, p1 the highest",
+            ),
+            (vec![("project", Value::from("../x"))], "edit's project takes an id"),
+            (vec![("project", Value::from("none"))], "edit's project takes an id"),
+            (
+                vec![("project", Value::from("p1")), ("section", Value::from("s1"))],
+                "edit moves a task to a project or to a section, not both",
+            ),
+        ] {
+            assert_eq!(edit_plan(&fields_of(&pairs)).err().as_deref(), Some(why), "{pairs:?}");
+        }
+    }
+
+    #[test]
+    fn a_block_starts_at_a_floating_time_and_lasts_its_minutes() {
+        let start = block_start("2026-12-21T09:30").expect("a start");
+        assert_eq!(block_start("2026-12-21 09:30"), Some(start));
+        assert_eq!(
+            block_body(start, 45),
+            serde_json::json!({ "due": { "date": "2026-12-21T09:30:00" }, "duration": { "amount": 45, "unit": "minute" } })
+        );
+        for text in [
+            "",
+            "2026-12-21",
+            "2026-12-21T9:30",
+            "2026-12-21T09:30:00",
+            "2026-12-21T24:00",
+            "2026-02-30T09:00",
+            "21/12/2026 09:30",
+            "2026-12-21T09:30Z",
+        ] {
+            assert_eq!(block_start(text), None, "{text}");
+        }
+        let mut timed = task("2026-12-21T09:30:00", 1, "write");
+        timed.duration = 45;
+        assert_eq!(
+            unblock_body(&timed),
+            Some(serde_json::json!({ "due": { "date": "2026-12-21" }, "duration": null }))
+        );
+        let mut day = task("2026-12-21", 1, "write");
+        assert_eq!(unblock_body(&day), None);
+        day.duration = 1440;
+        assert_eq!(unblock_body(&day), Some(serde_json::json!({ "duration": null })));
+        let timed_only = task("2026-12-21T09:30:00", 1, "write");
+        assert_eq!(
+            unblock_body(&timed_only),
+            Some(serde_json::json!({ "due": { "date": "2026-12-21" }, "duration": null }))
+        );
     }
 }

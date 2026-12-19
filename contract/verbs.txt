@@ -17,3 +17,12 @@ priority
 review
 subtask
 delete
+edit
+comments
+comment
+labels
+sections
+filter
+schedule
+unschedule
+sync

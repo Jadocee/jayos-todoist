@@ -162,7 +162,7 @@ check "status succeeds over three tasks" "0|true|3|1|" \
     "$ST|$(out .configured)|$(out .count)|$(out .overdue)|$(out .error)"
 check "overdue first, then today's by priority, highest first" "t3 t2 t1" "$(out '[.tasks[].id] | join(" ")')"
 check "a task is the Python's five keys, then the day, the time, whether it repeats, its project, its parent and the day it was made" \
-    "id,content,priority,due,url,day,time,recurring,project_id,parent_id,added|$YESTERDAY|https://app.todoist.com/app/task/t3" \
+    "id,content,priority,due,url,day,time,recurring,project_id,parent_id,added,description,labels,section_id,recurrence,duration,deadline,comment_count|$YESTERDAY|https://app.todoist.com/app/task/t3" \
     "$(out '.tasks[0] | keys_unsorted | join(",")')|$(out '.tasks[0].due')|$(out '.tasks[0].url')"
 check "one request, to the filter" "1|GET|/api/v1/tasks/filter" "$(asked)|$(first .method)|$(first .path)"
 check "asking today | overdue, in English, a page of 200" "today | overdue|en|200" \
@@ -287,7 +287,7 @@ check "with no number it is seven days, today among them, a page of 200" "0|1|to
 check "keeping today to the sixth day after it, by day: the overdue, the undated and the eighth day left out" \
     "u1 u6 u2 u3|4|0" "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
 check "each with the day it falls on" "$TODAY $TOMORROW" "$(out '[.tasks[0:2][].day] | join(" ")')"
-check "in status's shape" "configured,count,overdue,tasks,error,stale,cached_at" "$(out 'keys_unsorted | join(",")')"
+check "in status's shape" "configured,count,overdue,tasks,error,stale,cached_at,offline,synced_at,queued" "$(out 'keys_unsorted | join(",")')"
 run upcoming 3 >/dev/null
 check "upcoming 3 asks for three days, and keeps them" "today | next 3 days|u1 u6" \
     "$(first '.query.query[0]')|$(out '[.tasks[].id] | join(" ")')"
@@ -335,25 +335,47 @@ check "with no project it says so, and asks nothing" "0|true|no project|0" \
 
 echo
 echo "complete"
-scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/close": [{"status": 204}]}'
+# A change is a Sync command now, with a UUID, sent as a form's `commands`.
+# Its queue outlives a case, as the views' answers do, so each case that
+# leaves one behind is followed by `forget`.
+SYNC_OK='{"POST /api/v1/sync": [{"status": 200, "sync": {}}]}'
+command() { first ".body.commands[0]$1"; }
+UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+forget
+scenario "$SYNC_OK"
 ST=$(run complete 6X7rM8997g3RQmvh)
-check "a close is one POST to the task's close, with no body" "0|true|1|POST|/api/v1/tasks/6X7rM8997g3RQmvh/close|null" \
-    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first .path)|$(first .body)"
+check "a close is one POST of one command to the Sync endpoint, as a form" \
+    "0|true|1|POST|/api/v1/sync|application/x-www-form-urlencoded|1" \
+    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first .path)|$(first '.headers["content-type"]')|$(first '.body.commands | length')"
+check "  item_close of the task, and nothing else" '{"id":"6X7rM8997g3RQmvh"}|item_close|args,type,uuid' \
+    "$(command '.args | tojson')|$(command .type)|$(command ' | keys | join(",")')"
+check "  with a UUID of its own, version 4" "1" "$(command .uuid | grep -cE "$UUID_RE")"
 check "  carrying the token as status does" "Bearer $TOKEN" "$(first '.headers.authorization')"
-scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/close": [{"status": 404, "body": {"error": "Task not found"}}]}'
+check "  and printing the envelope, ok, the queue left empty" '{"ok":true}|[]' \
+    "$(cat "$WORK/out")|$(jq -c . "$KEPT/queue.json")"
+FIRST_UUID=$(command .uuid)
+run complete 6X7rM8997g3RQmvh >/dev/null
+check "  a second close is another command, by another UUID" "1" \
+    "$(if [[ "$(command .uuid)" != "$FIRST_UUID" ]]; then echo 1; else echo 0; fi)"
+scenario '{"POST /api/v1/sync": [{"status": 200, "sync": {"item_close": {"error_tag": "ITEM_NOT_FOUND", "error_code": 22, "error": "Task not found", "http_code": 400}}}]}'
 ST=$(run complete 6X7rM8997g3RQmvh)
-check "a refused close exits 1 and says so, and no more" "1|false|could not close the task" \
-    "$ST|$(out .ok)|$(out .error)"
+check "a close Todoist refuses exits 1 and says so, and no more" "1|false|could not close the task|[]" \
+    "$ST|$(out .ok)|$(out .error)|$(jq -c . "$KEPT/queue.json")"
 check "  with the token nowhere" " nowhere" "$(leaked)"
+scenario "$(answer 'POST /api/v1/sync' 404 '{"error": "no"}')"
+ST=$(run complete 6X7rM8997g3RQmvh)
+check "and so is a request refused whole, which ran nothing" "1|false|could not close the task|[]" \
+    "$ST|$(out .ok)|$(out .error)|$(jq -c . "$KEPT/queue.json")"
+forget
 
 echo
 echo "reopen: the popup's undo"
-scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/reopen": [{"status": 204}]}'
+scenario "$SYNC_OK"
 ST=$(run reopen 6X7rM8997g3RQmvh)
-check "a reopen is one POST to the task's reopen, with no body" \
-    "0|true|1|POST|/api/v1/tasks/6X7rM8997g3RQmvh/reopen|null|Bearer $TOKEN" \
-    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first .path)|$(first .body)|$(first '.headers.authorization')"
-scenario '{"POST /api/v1/tasks/6X7rM8997g3RQmvh/reopen": [{"status": 404, "body": {"error": "Task not found"}}]}'
+check "a reopen is one item_uncomplete of the task, sent to the Sync endpoint" \
+    "0|true|1|POST|/api/v1/sync|item_uncomplete|{\"id\":\"6X7rM8997g3RQmvh\"}|Bearer $TOKEN" \
+    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first .path)|$(command .type)|$(command '.args | tojson')|$(first '.headers.authorization')"
+scenario '{"POST /api/v1/sync": [{"status": 200, "sync": {"*": {"error_tag": "ITEM_NOT_FOUND"}}}]}'
 ST=$(run reopen 6X7rM8997g3RQmvh)
 check "a refused reopen exits 1 and says so" "1|false|could not reopen the task" "$ST|$(out .ok)|$(out .error)"
 for verb in complete reopen; do
@@ -362,6 +384,7 @@ for verb in complete reopen; do
         check "$verb $id: refused, nothing sent" "1|false|0" "$ST|$(out .ok)|$(asked)"
     done
 done
+forget
 
 echo
 echo "postpone"
@@ -571,9 +594,11 @@ scenario '{"GET /api/v1/tasks/filter": [{"status": 429, "delay": 1.1, "headers":
 ST=$(run status)
 check "a wait of u64's largest, after a slow first answer, is one past the deadline, not a sum that ends the run" \
     "0|1|http 429" "$ST|$(asked)|$(out .error)"
-scenario '{"POST /api/v1/tasks/t1/close": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 204}]}'
+scenario '{"POST /api/v1/sync": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 200, "sync": {}}]}'
 ST=$(run complete t1)
-check "a close refused with 429 is sent again, once" "0|true|2" "$ST|$(out .ok)|$(asked)"
+check "a close refused with 429 is sent again, once, by the same UUID" "0|true|2|1" \
+    "$ST|$(out .ok)|$(asked)|$(jq -s 'map(.body.commands[0].uuid) | unique | length' "$WORK/requests.jsonl")"
+forget
 
 echo
 echo "the last good answer, kept and served"
@@ -662,7 +687,7 @@ scenario "$(answer 'GET /api/v1/projects' 503 '{}')"
 ST=$(run projects)
 check "  and the projects', so a default can still be chosen offline" "0|true|true|http 503|p0|$(jq -r .cached_at "$KEPT/projects.json")" \
     "$ST|$(out .configured)|$(out .stale)|$(out .error)|$(out '.projects[0].id')|$(out .cached_at)"
-check "  projects in their own shape" "configured,projects,error,stale,cached_at" "$(out 'keys_unsorted | join(",")')"
+check "  projects in their own shape" "configured,projects,error,stale,cached_at,offline,synced_at" "$(out 'keys_unsorted | join(",")')"
 
 scenario "$(answer 'GET /api/v1/tasks/filter' 200 "{\"results\": $THREE}")"
 chmod 755 "$KEPT"
@@ -705,7 +730,7 @@ check "due-soon 10 asks for today and tomorrow, a page of 200" "0|1|today | tomo
     "$ST|$(asked)|$(first '.query.query[0]')|$(first '.query.lang[0]')|$(first '.query.limit[0]')"
 check "  and names the tasks due at a time in the next ten minutes, earliest first" "d1 d5|2|0" \
     "$(out '[.tasks[].id] | join(" ")')|$(out .count)|$(out .overdue)"
-check "  in status's shape, read now" "configured,count,overdue,tasks,error,stale,cached_at|true|false" \
+check "  in status's shape, read now" "configured,count,overdue,tasks,error,stale,cached_at,offline,synced_at,queued|true|false" \
     "$(out 'keys_unsorted | join(",")')|$(out .configured)|$(out .stale)"
 check "  with each task's time on this machine's clock" "$(date -u -d '+8 min' +%H:%M)" \
     "$(out '.tasks[] | select(.id == "d5") | .time')"
@@ -782,7 +807,7 @@ check "  counting what it lists, and the overdue among them" "9|9|2|" \
 check "  priority in the API's scale, 4 for p1, as every task prints it" "4|3|2|1" \
     "$(out '[.tasks[] | select(.id == "x10" or .id == "x8" or .id == "x7" or .id == "x1") | .priority] | map(tostring) | join("|")')"
 check "  in status's shape, each task in task-keys.txt's" \
-    "configured,count,overdue,tasks,error,stale,cached_at|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added" \
+    "configured,count,overdue,tasks,error,stale,cached_at,offline,synced_at,queued|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added,description,labels,section_id,recurrence,duration,deadline,comment_count" \
     "$(out 'keys_unsorted | join(",")')|$(out '.tasks[0] | keys_unsorted | join(",")')"
 check "  and the token nowhere else" "Bearer $TOKEN| nowhere" "$(first '.headers.authorization')|$(leaked)"
 run matrix 3 >/dev/null
@@ -850,7 +875,7 @@ check "  nothing past the window, whatever its priority, and nothing undated" "8
 check "  each with its day and time" "$YESTERDAY||$TODAY|08:00|$(day '+41 days')|" \
     "$(out '.tasks[0].day')|$(out '.tasks[0].time')|$(out '.tasks[3].day')|$(out '.tasks[3].time')|$(out '.tasks[7].day')|$(out '.tasks[7].time')"
 check "  in status's shape, each task in task-keys.txt's" \
-    "configured,count,overdue,tasks,error,stale,cached_at|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added" \
+    "configured,count,overdue,tasks,error,stale,cached_at,offline,synced_at,queued|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added,description,labels,section_id,recurrence,duration,deadline,comment_count" \
     "$(out 'keys_unsorted | join(",")')|$(out '.tasks[0] | keys_unsorted | join(",")')"
 run calendar 10 >/dev/null
 check "calendar 10 asks for ten days, and keeps them" "overdue | today | next 10 days|c1 c3 c2 c5 c6 c4 c10" \
@@ -894,25 +919,21 @@ forget
 
 echo
 echo "priority: a task's priority, p1 the highest"
-UPDATED='{"id": "t1", "content": "renew the lease", "priority": 4,
-          "due": {"date": "'"$TODAY"'", "string": "today", "is_recurring": false, "timezone": null}}'
-scenario "$(jq -nc --argjson t "$UPDATED" '{"POST /api/v1/tasks/t1": [{status: 200, body: $t}]}')"
+forget
+scenario "$SYNC_OK"
 ST=$(run priority t1 p1)
-check "priority t1 p1 is one POST to the task, the token as every request carries it" \
-    "0|1|POST|/api/v1/tasks/t1|Bearer $TOKEN|application/json" \
-    "$ST|$(asked)|$(first .method)|$(first .path)|$(first '.headers.authorization')|$(first '.headers["content-type"] | split(";")[0]')"
-check "  sending p1 as the API's 4, and nothing else" '{"priority":4}' "$(first '.body | tojson')"
+check "priority t1 p1 is one item_update to the Sync endpoint, the token as every request carries it" \
+    "0|1|POST|/api/v1/sync|Bearer $TOKEN|item_update" \
+    "$ST|$(asked)|$(first .method)|$(first .path)|$(first '.headers.authorization')|$(command .type)"
+check "  sending p1 as the API's 4, and nothing else" '{"id":"t1","priority":4}' "$(command '.args | tojson')"
 check "  and printing the envelope, ok" '{"ok":true}' "$(cat "$WORK/out")"
 for c in "1|4" "2|3" "3|2" "4|1" "p2|3" "p3|2" "p4|1" "P1|4" "P4|1"; do
     ST=$(run priority t1 "${c%%|*}")
-    check "priority t1 ${c%%|*} sends ${c#*|}" "0|true|1|${c#*|}" "$ST|$(out .ok)|$(asked)|$(first .body.priority)"
+    check "priority t1 ${c%%|*} sends ${c#*|}" "0|true|1|${c#*|}" "$ST|$(out .ok)|$(asked)|$(command .args.priority)"
 done
-REPEATING_ANSWER='{"id": "t1", "content": "water the plants", "priority": 3,
-                   "due": {"date": "'"$TODAY"'", "string": "every day", "is_recurring": true, "timezone": null}}'
-scenario "$(jq -nc --argjson t "$REPEATING_ANSWER" '{"POST /api/v1/tasks/t1": [{status: 200, body: $t}]}')"
 ST=$(run priority t1 2)
-check "a repeating task is changed as any other: one POST, no read, and its date not named" "0|true|1|POST|priority" \
-    "$ST|$(out .ok)|$(asked)|$(first .method)|$(first '.body | keys | join(",")')"
+check "a repeating task is changed as any other: one command, no read, and its date not named" "0|true|1|POST|id,priority" \
+    "$ST|$(out .ok)|$(asked)|$(first .method)|$(command '.args | keys | join(",")')"
 ST=$(run priority)
 check "no id: refused before anything is sent" "1|false|priority needs a task id|0" \
     "$ST|$(out .ok)|$(out .error)|$(asked)"
@@ -930,23 +951,33 @@ for level in "" 0 5 p0 p5 pp1 high -1 "1 2" "p1 p2"; do
         "1|false|priority takes 1, 2, 3 or 4, or p1 to p4, p1 the highest|0|error,ok" \
         "$ST|$(out .ok)|$(out .error)|$(asked)|$(out 'keys | join(",")')"
 done
-for c in "404|http 404" "500|http 500" "401|unauthorised"; do
-    scenario "$(answer 'POST /api/v1/tasks/t1' "${c%%|*}" '{"error": "no"}')"
+for c in "404|http 404" "400|http 400" "401|unauthorised" "403|unauthorised"; do
+    scenario "$(answer 'POST /api/v1/sync' "${c%%|*}" '{"error": "no"}')"
     ST=$(run priority t1 p1)
-    check "a ${c%%|*} exits 1 and says so" "1|false|could not set the task's priority: ${c#*|}|1" \
-        "$ST|$(out .ok)|$(out .error)|$(asked)"
+    check "a ${c%%|*} exits 1 and says so, and keeps nothing" "1|false|could not set the task's priority: ${c#*|}|1|[]" \
+        "$ST|$(out .ok)|$(out .error)|$(asked)|$(jq -c . "$KEPT/queue.json")"
     check "  with the token nowhere" " nowhere" "$(leaked)"
 done
-scenario '{"POST /api/v1/tasks/t1": [{"close": true}]}'
+scenario '{"POST /api/v1/sync": [{"status": 200, "sync": {"item_update": {"error_tag": "ITEM_NOT_FOUND", "error": "Task not found"}}}]}'
 ST=$(run priority t1 p1)
-check "no answer is unreachable" "1|could not set the task's priority: unreachable" "$ST|$(out .error)"
-scenario "$(jq -nc --argjson t "$UPDATED" '{"POST /api/v1/tasks/t1": [{status: 429, headers: {"Retry-After": "0"}, body: {}},
-                                                                    {status: 200, body: $t}]}')"
+check "a command Todoist refuses says its tag, and only its tag" "1|could not set the task's priority: refused (ITEM_NOT_FOUND)" \
+    "$ST|$(out .error)"
+for c in '{"status": 500, "body": {}}|http 500' '{"close": true}|unreachable'; do
+    forget
+    scenario "{\"POST /api/v1/sync\": [${c%%|*}]}"
+    ST=$(run priority t1 p1)
+    check "a request that may have run, ${c#*|}, is kept and said as queued, exit 0" \
+        "0|true|true|1|$(first '.body.commands[0].uuid')" \
+        "$ST|$(out .ok)|$(out .queued)|$(jq length "$KEPT/queue.json")|$(jq -r '.[0].uuid' "$KEPT/queue.json")"
+done
+forget
+scenario '{"POST /api/v1/sync": [{"status": 429, "headers": {"Retry-After": "0"}, "body": {}}, {"status": 200, "sync": {}}]}'
 ST=$(run priority t1 p1)
-check "a 429 is sent again, once, the same body" "0|true|2|4|4" \
-    "$ST|$(out .ok)|$(asked)|$(first .body.priority)|$(second .body.priority)"
-check "  and nothing is kept: a change is not a view" "none" \
-    "$(if [[ -e "$KEPT" ]]; then echo kept; else echo none; fi)"
+check "a 429 is sent again, once, the same command" "0|true|2|4|4|1" \
+    "$ST|$(out .ok)|$(asked)|$(first .body.commands[0].args.priority)|$(second .body.commands[0].args.priority)|$(jq -s 'map(.body.commands[0].uuid) | unique | length' "$WORK/requests.jsonl")"
+check "  and no view is kept: a change is not a view" "queue.json queue.lock" \
+    "$(find "$KEPT" -type f -printf '%f\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+forget
 
 echo
 echo "review: every open task, page after page"
@@ -978,7 +1009,7 @@ check "listing both pages as matrix sorts: by priority, then day, the undated la
 check "  counting what it lists, and the overdue among them" "6|6|1|" \
     "$(out .count)|$(out '.tasks | length')|$(out .overdue)|$(out .error)"
 check "  in status's shape, each task in task-keys.txt's" \
-    "configured,count,overdue,tasks,error,stale,cached_at|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added" \
+    "configured,count,overdue,tasks,error,stale,cached_at,offline,synced_at,queued|id,content,priority,due,url,day,time,recurring,project_id,parent_id,added,description,labels,section_id,recurrence,duration,deadline,comment_count" \
     "$(out 'keys_unsorted | join(",")')|$(out '.tasks[0] | keys_unsorted | join(",")')"
 # Each of v1 to v4, in that order, by its id.
 each() { out "[(\"v1\", \"v2\", \"v3\", \"v4\") as \$i | .tasks[] | select(.id == \$i) | .$1] | join(\"|\")"; }
@@ -1100,30 +1131,28 @@ check "  and nothing is kept: a change is not a view" "none" \
 
 echo
 echo "delete: a task and its subtasks, for good"
-scenario '{"DELETE /api/v1/tasks/6X7rM8997g3RQmvh": [{"status": 204}]}'
+forget
+scenario "$SYNC_OK"
 ST=$(run delete 6X7rM8997g3RQmvh)
-check "delete is one DELETE of the task, with no body, the token as every request carries it" \
-    "0|1|DELETE|/api/v1/tasks/6X7rM8997g3RQmvh|null|Bearer $TOKEN" \
-    "$ST|$(asked)|$(first .method)|$(first .path)|$(first .body)|$(first '.headers.authorization')"
+check "delete is one item_delete of the task, to the Sync endpoint, the token as every request carries it" \
+    "0|1|POST|/api/v1/sync|item_delete|{\"id\":\"6X7rM8997g3RQmvh\"}|Bearer $TOKEN" \
+    "$ST|$(asked)|$(first .method)|$(first .path)|$(command .type)|$(command '.args | tojson')|$(first '.headers.authorization')"
 check "  and prints the envelope, ok" '{"ok":true}' "$(cat "$WORK/out")"
-for answer in '{"status": 200, "body": {"id": "6X7rM8997g3RQmvh"}}' '{"status": 200, "raw": "not json"}'; do
-    scenario "{\"DELETE /api/v1/tasks/6X7rM8997g3RQmvh\": [$answer]}"
-    ST=$(run delete 6X7rM8997g3RQmvh)
-    check "the status is the whole answer: $answer is done" '0|{"ok":true}' "$ST|$(cat "$WORK/out")"
-done
-for c in "404|http 404" "401|unauthorised" "403|unauthorised" "500|http 500"; do
-    scenario "$(answer 'DELETE /api/v1/tasks/6X7rM8997g3RQmvh' "${c%%|*}" '{"error": "no"}')"
+for c in "404|http 404" "401|unauthorised" "403|unauthorised"; do
+    scenario "$(answer 'POST /api/v1/sync' "${c%%|*}" '{"error": "no"}')"
     ST=$(run delete 6X7rM8997g3RQmvh)
     check "a ${c%%|*} exits 1 and says so" "1|false|could not delete the task: ${c#*|}|1" \
         "$ST|$(out .ok)|$(out .error)|$(asked)"
     check "  with the token nowhere" " nowhere" "$(leaked)"
 done
-scenario '{"DELETE /api/v1/tasks/6X7rM8997g3RQmvh": [{"close": true}]}'
+scenario '{"POST /api/v1/sync": [{"status": 200, "body": {"sync_token": "x"}}]}'
 ST=$(run delete 6X7rM8997g3RQmvh)
-check "no answer is unreachable" "1|could not delete the task: unreachable" "$ST|$(out .error)"
-scenario '{"DELETE /api/v1/tasks/6X7rM8997g3RQmvh": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 204}]}'
+check "an answer that says nothing of the command keeps it, queued" "0|true|true|1" \
+    "$ST|$(out .ok)|$(out .queued)|$(jq length "$KEPT/queue.json")"
+forget
+scenario '{"POST /api/v1/sync": [{"status": 429, "headers": {"Retry-After": "0"}}, {"status": 200, "sync": {}}]}'
 ST=$(run delete 6X7rM8997g3RQmvh)
-check "a delete refused with 429 is sent again, once" "0|true|2|DELETE DELETE" \
+check "a delete refused with 429 is sent again, once" "0|true|2|POST POST" \
     "$ST|$(out .ok)|$(asked)|$(jq -r -s 'map(.method) | join(" ")' "$WORK/requests.jsonl")"
 for id in "" "../projects" "6X7/close" "6X7?query=x"; do
     # Unquoted on purpose, so that "" is no id at all.
@@ -1132,7 +1161,8 @@ for id in "" "../projects" "6X7/close" "6X7?query=x"; do
     check "delete '$id': refused, nothing sent" "1|false|delete needs a task id|0" \
         "$ST|$(out .ok)|$(out .error)|$(asked)"
 done
-check "  and nothing is kept" "none" "$(if [[ -e "$KEPT" ]]; then echo kept; else echo none; fi)"
+check "  and no view is kept" "" "$(find "$KEPT" -name '*.json' ! -name queue.json -printf '%f\n')"
+forget
 
 echo
 echo "JAYOS_TODOIST_API: this machine, or nothing"
