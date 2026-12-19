@@ -9,17 +9,19 @@
 # and the lines above say which file. 2: could not run -- a source this reads
 # is missing -- which is not the same answer as "current".
 #
-# Eight files are made here, from the code and never by hand: a contract
+# Sixteen files are made here, from the code and never by hand: a contract
 # written by hand beside the code would be a second description of it, and
 # the two would drift. verbs.txt from the dispatch in main(); status-keys.txt
 # and task-keys.txt from the fields of the two structs `status` prints, which
-# `upcoming`, `project`, `due-soon`, `matrix`, `calendar` and `review` print
-# too, and whose task every verb that lists tasks prints; projects-keys.txt and
-# project-keys.txt from the two structs `projects` prints; reply-keys.txt
-# from the envelope src/support/emit.rs prints for the verbs that change
-# something; runtime.txt from what the program reads and writes -- the
-# environment's overrides, the token file under the config root, the
-# settings key and the cache directory; and steps.txt from
+# `upcoming`, `project`, `due-soon`, `matrix`, `calendar`, `review` and
+# `filter` print too, and whose task every verb that lists tasks prints;
+# projects-keys.txt and project-keys.txt from the two structs `projects`
+# prints, and the same two of `labels`, `sections` and `comments` from
+# theirs; sync-keys.txt and dropped-keys.txt from what `sync` prints;
+# reply-keys.txt from the envelope src/support/emit.rs prints for the verbs
+# that change something; runtime.txt from what the program reads and
+# writes -- the environment's overrides, the token file under the config
+# root, the settings key and the cache directory; and steps.txt from
 # packaging/steps.sh's dispatch.
 #
 # files.txt is the other kind: a promise, written by hand, of where the
@@ -84,7 +86,7 @@ fields() { # fields <file> <opening line pattern>
 # `priority`, `subtask` and `delete` print, from the four functions of
 # emit.rs that print it, in the order they first name each.
 replies() { # replies <emit.rs>
-    code "$1" | awk '/^pub fn (failure|success|success_with|success_with_id)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
+    code "$1" | awk '/^pub fn (failure|success|success_with|success_with_id|success_queued)\(/ { inside = 1 } inside { print } inside && /^}/ { inside = 0 }' \
         | grep -oE '"[a-z_]+": ' | tr -d '": ' | awk '!seen[$0]++'
 }
 
@@ -119,13 +121,19 @@ generate() { # generate <dir>
     grep -q '^reads \$CONFIG/' <<<"$reads" || die "read no token file from src/bin/jayos-todoist.rs"
     grep -q '^reads \$SETTINGS ' <<<"$reads" || die "read no settings key from src/bin/jayos-todoist.rs"
     grep -q '^writes \$CACHE/' <<<"$reads" || die "read no cache directory from src/bin/jayos-todoist.rs"
+    local -A listed=()
+    local name
+    for name in Labels Label Sections Section Comments Comment SyncReply Dropped; do
+        listed[$name]=$(fields "$MAIN" "^struct $name \\{")
+        [[ -n "${listed[$name]}" ]] || die "read no fields from $name in src/bin/jayos-todoist.rs"
+    done
     steps=$(sed -n -E 's/^    ([a-z]+)\)[[:space:]]+step_[a-z]+.*;;$/\1/p' "$STEPS")
     [[ -n "$steps" ]] || die "read no verbs from packaging/steps.sh's dispatch"
 
     { header "The verbs of jayos-todoist, in /usr/bin, in its dispatch's order; with none it runs status." \
           "the dispatch in src/bin/jayos-todoist.rs's main()"
       printf '%s\n' "$verbs"; } > "$dir/verbs.txt"
-    { header "The keys of the object \`jayos-todoist status\`, \`upcoming\`, \`project\` and \`due-soon\` print, in the order they print them." \
+    { header "The keys of the object \`jayos-todoist status\`, \`upcoming\`, \`project\`, \`due-soon\`, \`matrix\`, \`calendar\`, \`review\` and \`filter\` print, in the order they print them." \
           "the fields of Status in src/bin/jayos-todoist.rs"
       printf '%s\n' "$status"; } > "$dir/status-keys.txt"
     { header "The keys of each task every verb that lists tasks prints, in the order it prints them." \
@@ -137,9 +145,33 @@ generate() { # generate <dir>
     { header "The keys of each project in \`jayos-todoist projects\`'s list, in the order it prints them." \
           "the fields of Project in src/bin/jayos-todoist.rs"
       printf '%s\n' "$project"; } > "$dir/project-keys.txt"
-    { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say, id where it is true and the verb made a task." \
-          "success, success_with, success_with_id and failure in src/support/emit.rs"
+    { header "The keys of the envelope the verbs that change something print: ok always, error where ok is false, message where it is true with something to say, id where it is true and the verb made a task or a comment, queued where it is true and the change is kept on this machine to be sent." \
+          "success, success_with, success_with_id, success_queued and failure in src/support/emit.rs"
       printf '%s\n' "$replies"; } > "$dir/reply-keys.txt"
+    { header "The keys of the object \`jayos-todoist labels\` prints, in the order it prints them." \
+          "the fields of Labels in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Labels]}"; } > "$dir/labels-keys.txt"
+    { header "The keys of each label in \`jayos-todoist labels\`'s list, in the order it prints them." \
+          "the fields of Label in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Label]}"; } > "$dir/label-keys.txt"
+    { header "The keys of the object \`jayos-todoist sections\` prints, in the order it prints them." \
+          "the fields of Sections in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Sections]}"; } > "$dir/sections-keys.txt"
+    { header "The keys of each section in \`jayos-todoist sections\`'s list, in the order it prints them." \
+          "the fields of Section in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Section]}"; } > "$dir/section-keys.txt"
+    { header "The keys of the object \`jayos-todoist comments\` prints, in the order it prints them." \
+          "the fields of Comments in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Comments]}"; } > "$dir/comments-keys.txt"
+    { header "The keys of each comment in \`jayos-todoist comments\`'s list, in the order it prints them." \
+          "the fields of Comment in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Comment]}"; } > "$dir/comment-keys.txt"
+    { header "The keys of the object \`jayos-todoist sync\` prints, in the order it prints them." \
+          "the fields of SyncReply in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[SyncReply]}"; } > "$dir/sync-keys.txt"
+    { header "The keys of each change in \`jayos-todoist sync\`'s dropped, one Todoist refused, in the order it prints them." \
+          "the fields of Dropped in src/bin/jayos-todoist.rs"
+      printf '%s\n' "${listed[Dropped]}"; } > "$dir/dropped-keys.txt"
     { header "What jayos-todoist reads and writes, one a line as <kind> <what>: env, an override it honours; reads, a file, or a key of one; writes, a directory of its own." \
           "src/bin/jayos-todoist.rs"
       printf '%s\n' "# \$CONFIG is \$XDG_CONFIG_HOME, or ~/.config; \$SETTINGS is the shell's settings.json, where JayOS's"
@@ -147,8 +179,10 @@ generate() { # generate <dir>
       printf '%s\n' "# and QS_SETTINGS stand in for the two paths. JAYOS_TODOIST_API points every request at a"
       printf '%s\n' "# stand-in Todoist on this machine, for the package's own tests; JayOS never sets it."
       printf '%s\n' "# \$CACHE is \$XDG_CACHE_HOME where it is absolute, or ~/.cache; the directory is 0700 and"
-      printf '%s\n' "# holds the last good answer of each view and due-soon's record of what it named, each"
-      printf '%s\n' "# 0600, and nothing of the token."
+      printf '%s\n' "# holds the last good answer of each view, due-soon's record of what it named, the copy"
+      printf '%s\n' "# of the account sync keeps (sync.json), the changes waiting to be sent (queue.json, and"
+      printf '%s\n' "# queue.lock, which every change and sync holds) and those Todoist refused (dropped.json),"
+      printf '%s\n' "# each 0600, and nothing of the token."
       printf '%s\n' "$reads"; } > "$dir/runtime.txt"
     { header "The verbs of packaging/steps.sh, which JayOS's recipe calls, with their arguments." \
           "packaging/steps.sh's dispatch"
@@ -163,7 +197,7 @@ generate "$WORK/new"
 
 if [[ "${1:-}" == --write ]]; then
     cp "$WORK/new"/*.txt "$OUT/" || die "could not write contract/"
-    echo "  contract/: verbs.txt, status-keys.txt, task-keys.txt, projects-keys.txt, project-keys.txt, reply-keys.txt, runtime.txt and steps.txt rewritten"
+    echo "  contract/: every generated .txt rewritten: $(cd "$WORK/new" && echo *.txt)"
     exit 0
 fi
 [[ -z "${1:-}" ]] || { echo "usage: tools/contract.sh [--write]" >&2; exit 2; }

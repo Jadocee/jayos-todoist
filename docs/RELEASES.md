@@ -111,6 +111,35 @@ calendar's tasks only where `calendar` is, so that change and this release
 can land in either order. A `verbs.txt` that names `review` is of a release
 whose `postpone` takes `none` and whose tasks carry the two keys.
 
+1.2.0 is a minor release. It adds nine verbs, `edit`, `comments`,
+`comment`, `labels`, `sections`, `filter`, `schedule`, `unschedule` and
+`sync` (`docs/TODOIST.md`); seven keys to every task, after `added`:
+`description`, `labels`, `section_id`, `recurrence`, `duration`,
+`deadline` and `comment_count`; three to every task view, `offline`,
+`synced_at` and `queued`, and two to `projects`, `offline` and `synced_at`;
+and one to the envelope, `queued`. A copy of the account, kept by `sync`,
+serves every view where Todoist cannot be reached, and a change made then is
+queued and sent once it can be. `complete`, `reopen`, `priority` and
+`delete` are Sync commands now, each with a UUID, where they were REST
+requests, so that each is queued offline and made once when sent again;
+their envelopes, words and exits are as they were, but that a request that
+may have run -- no answer, a 5xx, a 429 asked twice -- answers `{"ok": true,
+"queued": true, ...}` with exit 0, where it failed with exit 1, since it
+will be made, and that a command Todoist refuses says its tag. Of the
+contract's `.txt` files, `verbs.txt` names the nine after `delete`,
+`task-keys.txt` the seven after `added`, `status-keys.txt` and
+`projects-keys.txt` theirs after `cached_at`, `reply-keys.txt` `queued`
+after `id`, and eight files are new: `labels-keys.txt`, `label-keys.txt`,
+`sections-keys.txt`, `section-keys.txt`, `comments-keys.txt`,
+`comment-keys.txt`, `sync-keys.txt` and `dropped-keys.txt`, which
+`files.txt` names. `contract/VERSION` stays 1, since no file's schema has
+moved. Minor and not major: a reader of the keys 1.1.0 printed finds them
+where they were, and a JayOS that pins 1.1.0 runs nothing that 1.2.0
+answers differently but a change sent while Todoist failed, which it is now
+told will be made. A `verbs.txt` that names `sync` is of a release with all
+of it, so JayOS can offer each feature where the installed package's
+`verbs.txt` names its verbs, and pin either release.
+
 ## What has run, and what has only been read
 
 Run, in a container that is not Arch: `tests/shell/test-packaging.sh`, with

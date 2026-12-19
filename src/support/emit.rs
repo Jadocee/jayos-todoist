@@ -88,6 +88,16 @@ pub fn success_with_id(id: impl std::fmt::Display) -> ExitCode {
     json(&serde_json::json!({ "ok": true, "id": id.to_string() }))
 }
 
+/// Print a success envelope for a change kept to be made later: `queued`
+/// true beside `ok`, and a message saying why.
+///
+/// For an action that is kept on this machine when what it acts on cannot
+/// be reached, and made once it can be: `ok`, because it will be made, and
+/// a caller that took it for a failure and asked again would ask twice.
+pub fn success_queued(message: impl std::fmt::Display) -> ExitCode {
+    json(&serde_json::json!({ "ok": true, "queued": true, "message": message.to_string() }))
+}
+
 /// Report an unrecognised subcommand consistently.
 ///
 /// Named verbs rather than a generic "usage": these are called from QML with a
