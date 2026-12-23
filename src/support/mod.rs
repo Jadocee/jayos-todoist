@@ -20,13 +20,15 @@
 //! running shell published, is the one read here too.
 //!
 //! The edits are two module paths -- `crate::emit` in `cli`, and a doc link
-//! in `emit` -- since the modules sit under `support` here, and one function
-//! added to `emit`, `success_with_id`, the envelope `subtask` prints with the
-//! id of the task it made. The two paths are the ones jayos-video's copies
-//! carry, and the three files are that repository's
-//! `src/support/{cli,emit,paths}.rs` byte for byte but for that function.
-//! It is in `emit` and not beside the verb, because tools/contract.sh reads
-//! the envelope's keys from `emit`'s functions into contract/reply-keys.txt.
+//! in `emit` -- since the modules sit under `support` here, and two
+//! functions added to `emit`: `success_with_id`, the envelope `subtask` and
+//! `comment` print with the id of what they made, and `success_queued`, the
+//! envelope of a change kept on this machine to be sent. The two paths are
+//! the ones jayos-video's copies carry, and the three files are that
+//! repository's `src/support/{cli,emit,paths}.rs` byte for byte but for those
+//! functions. They are in `emit` and not beside the verbs, because
+//! tools/contract.sh reads the envelope's keys from `emit`'s functions into
+//! contract/reply-keys.txt.
 //!
 //! A fix to one copy is a fix to one copy: a change to any of these files in
 //! JayOS is carried here by hand, diffed from the commit above.

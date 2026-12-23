@@ -18,7 +18,17 @@ answering at all. The turns start again whenever the scenario changes.
 
 Every request is appended to <requests.jsonl> as one JSON object: the method,
 the path, the query (each name to its list of values), the headers a case
-asks about, and the body, parsed where it is JSON.
+asks about, and the body, parsed where it is JSON. A form, as the Sync
+endpoint is sent, is recorded as an object of its fields, each the last
+value given, and its `commands` and `resource_types` parsed from their JSON.
+
+An answer to the Sync endpoint may carry "sync", which makes its
+"sync_status" from the commands the request sent, since a case cannot know
+the UUIDs the program makes: each command's type names its answer, "*" the
+answer of every type not named, "ok" where neither is, and a null leaves
+the command out of the answer altogether. Each command with a temp_id is
+given a real id in "temp_id_mapping", "real-" and the temp_id's first eight
+characters. Whatever "body" holds is answered beside them.
 
 Python and not a script of the suite's own: the program speaks HTTP/1.1 with
 keep-alive and gzip offered, and a server that answered it by hand would be a
@@ -58,10 +68,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         url = urllib.parse.urlsplit(self.path)
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
-        try:
-            parsed = json.loads(body) if body else None
-        except ValueError:
-            parsed = body.decode("utf-8", "replace")
+        form = (self.headers.get("Content-Type") or "").startswith("application/x-www-form-urlencoded")
+        if form:
+            parsed = {k: v[-1] for k, v in urllib.parse.parse_qs(body.decode(), keep_blank_values=True).items()}
+            for field in ("commands", "resource_types"):
+                if field in parsed:
+                    try:
+                        parsed[field] = json.loads(parsed[field])
+                    except ValueError:
+                        pass
+        else:
+            try:
+                parsed = json.loads(body) if body else None
+            except ValueError:
+                parsed = body.decode("utf-8", "replace")
         record = {
             "method": self.command,
             "path": url.path,
@@ -84,7 +104,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.close_connection = True
         if reply.get("close"):
             return
-        if "raw" in reply:
+        if "sync" in reply:
+            answer = dict(reply.get("body") or {})
+            status, made = {}, {}
+            commands = parsed.get("commands") if isinstance(parsed, dict) else None
+            for command in commands if isinstance(commands, list) else []:
+                kind = command.get("type")
+                verdict = reply["sync"].get(kind, reply["sync"].get("*", "ok"))
+                if verdict is not None:
+                    status[command.get("uuid")] = verdict
+                if command.get("temp_id") and verdict == "ok":
+                    made[command["temp_id"]] = "real-" + command["temp_id"][:8]
+            answer["sync_status"] = status
+            answer["temp_id_mapping"] = made
+            payload = json.dumps(answer).encode()
+        elif "raw" in reply:
             payload = reply["raw"].encode()
         elif reply.get("body") is None:
             payload = b""

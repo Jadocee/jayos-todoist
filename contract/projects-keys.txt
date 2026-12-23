@@ -5,3 +5,5 @@ projects
 error
 stale
 cached_at
+offline
+synced_at

@@ -13,34 +13,49 @@ program's code, read and not run.
 | Verb | Asks Todoist | Prints |
 |---|---|---|
 | `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error, stale, cached_at}` |
-| `complete <id>` | `POST /api/v1/tasks/<id>/close` | `{"ok": true}`, or `{"ok": false, "error": ...}` and exit 1 |
+| `complete <id>` | `POST /api/v1/sync` with one `item_close` | `{"ok": true}`, or `{"ok": true, "queued": true, ...}` where Todoist cannot be reached, or `{"ok": false, "error": ...}` and exit 1 |
 | `add [--project=<id>] <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}`, then `POST /api/v1/tasks/<new id>/move` with `{"project_id": ...}` where the text names no project | the same envelope, and `message` where the move did not happen |
 | `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
 | `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
 | `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
 | `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |
 | `projects` | `GET /api/v1/projects?limit=200` | `{configured, projects, error, stale, cached_at}` |
-| `reopen <id>` | `POST /api/v1/tasks/<id>/reopen` | the envelope `complete` prints |
+| `reopen <id>` | `POST /api/v1/sync` with one `item_uncomplete` | the envelope `complete` prints |
 | `postpone <id> <when>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/tasks/<id>` with the new date, or with `{"due_string": "no date", "due_lang": "en"}` for `none` | the same envelope, and `message` where `none` found no date to take |
 | `due-soon [minutes]` | `GET /api/v1/tasks/filter?query=today \| tomorrow&lang=en&limit=200` | what `status` prints, of the tasks due at a time in the next minutes not named before |
 | `matrix [days]` | `GET /api/v1/tasks/filter?query=overdue \| today \| next <days> days \| p1 \| p2 \| p3&lang=en&limit=200` | what `status` prints, every task of the page, by priority |
 | `calendar [days]` | `GET /api/v1/tasks/filter?query=overdue \| today \| next <days> days&lang=en&limit=200` | what `status` prints, every task of the page, by day and time |
-| `priority <id> <level>` | `POST /api/v1/tasks/<id>` with `{"priority": 5 - level}` | the envelope `complete` prints |
+| `priority <id> <level>` | `POST /api/v1/sync` with one `item_update` of `{"priority": 5 - level}` | the envelope `complete` prints |
 | `review` | `GET /api/v1/tasks?limit=200`, then the same with `&cursor=<next_cursor>`, five pages at most | what `status` prints, up to 1000 tasks, by priority |
 | `subtask <parent-id> [--due <when>] <text...>` | `POST /api/v1/tasks` with `{"content": ..., "parent_id": ...}`, and `"due_date"` where `--due` is given | `{"ok": true, "id": <the new task's>}`, or `message` in place of `id` where Todoist names none, or the failure `complete` prints |
-| `delete <id>` | `DELETE /api/v1/tasks/<id>` | the envelope `complete` prints |
+| `delete <id>` | `POST /api/v1/sync` with one `item_delete` | the envelope `complete` prints |
+| `edit <id> [fields]` | `POST /api/v1/sync` with an `item_update` of the fields, then an `item_move` for `--project` or `--section`; `GET /api/v1/tasks/<id>` first for `--section none` alone | the envelope `complete` prints |
+| `comments <id>` | `GET /api/v1/comments?task_id=<id>&limit=200` | `{configured, comments, error, stale, cached_at, offline, synced_at}` |
+| `comment <id>`, its text on stdin | `POST /api/v1/sync` with one `note_add` | the envelope, with `id`, the comment's, where Todoist says it |
+| `labels` | `GET /api/v1/labels?limit=200` | `{configured, labels, error, stale, cached_at, offline, synced_at}` |
+| `sections [project-id]` | `GET /api/v1/sections?limit=200`, with `&project_id=<id>` where one is given | `{configured, sections, error, stale, cached_at, offline, synced_at}` |
+| `filter <query...>` | `GET /api/v1/tasks/filter?query=<query>&lang=en&limit=200` | what `status` prints, every task of the page, by day |
+| `schedule <id> <YYYY-MM-DDTHH:MM> <minutes>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/sync` with one `item_update` of `due` and `duration` | the envelope `complete` prints |
+| `unschedule <id>` | `GET /api/v1/tasks/<id>`, then `POST /api/v1/sync` with one `item_update` of `due` and `duration` | the same envelope, and `message` where it has no time to take |
+| `sync` | `POST /api/v1/sync` with the queued `commands`, where there are any, then with `sync_token` and `resource_types` | `{ok, error, full, synced_at, tasks, sent, queued, dropped}`, exit 1 where `ok` is false |
 
 `contract/verbs.txt` lists them, made from the dispatch in `main()`.
-`contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt` and
-`project-keys.txt` list the keys, made from the structs that print them, and
-`reply-keys.txt` the envelope's, made from the functions of
-`src/support/emit.rs` that print it. The envelope's keys print in
+`contract/status-keys.txt`, `task-keys.txt`, `projects-keys.txt`,
+`project-keys.txt`, `labels-keys.txt`, `label-keys.txt`, `sections-keys.txt`,
+`section-keys.txt`, `comments-keys.txt`, `comment-keys.txt`, `sync-keys.txt`
+and `dropped-keys.txt` list the keys, made from the structs that print them,
+and `reply-keys.txt` the envelope's, made from the functions of
+`src/support/emit.rs` that print it. A verb a desktop may use is one
+`verbs.txt` names: it is the list of what an installed package does, and
+JayOS reads the installed one, `/usr/share/jayos-todoist/contract/verbs.txt`,
+rather than a version. The envelope's keys print in
 serde_json's order, which is the alphabet's: `{"id":"n9","ok":true}`. A
 reader reads them by name.
 
 A task is `{id, content, priority, due, url, day, time, recurring,
-project_id, parent_id, added}`, the first five as the shell has always read
-them. `due` is
+project_id, parent_id, added, description, labels, section_id, recurrence,
+duration, deadline, comment_count}`, the first five as the shell has always
+read them. `due` is
 Todoist's `due.date`, a day or a day and a time, and empty for a task with
 none. `day` and `time` are when it falls on this machine's clock, `YYYY-MM-DD`
 and `HH:MM`, and `time` is empty for a task due on a day. Todoist sends a time
@@ -60,6 +75,25 @@ UTC, one at the end of 9999 among them, and of a parent and a day made on
 both clocks, and `tests/shell/test-api.sh` on a clock ten hours ahead, those
 too. **Read**: the three shapes, from the reference's *Due dates*, and
 `parent_id` and `added_at`, null where unknown, from its *Tasks*.
+
+The seven after `added` came in 1.2.0. `description` is the task's, as
+written, and empty for none. `labels` is the list of its labels' names, in
+Todoist's order, and empty for none. `section_id` is the section it is in,
+and empty for none. `recurrence` is the rule of a repeating date, Todoist's
+`due.string`, `every monday 9am`, and empty for a date that does not repeat:
+what an editor shows in place of a date that is not one day. `duration` is
+how long it takes, in minutes, and 0 for none; a duration Todoist keeps in
+days is that many days of minutes, and an amount or a unit that is not one
+is 0. `deadline` is the day it must be done by, `YYYY-MM-DD`, and empty for
+none: a deadline is a day and never a time, and whatever follows its first
+ten characters is not read. `comment_count` is how many comments it has,
+counted from the copy `sync` keeps, with the comments still queued, and 0
+where no copy holds the task's: Todoist's own `note_count` is deprecated,
+and the reference says it "only returns 0". A desktop that wants a task's
+comments asks `comments`. **Run**: the unit tests of each key over every
+shape, and `tests/shell/test-offline.sh` over a copy that holds each.
+**Read**: the fields, from the reference's *Tasks* and its Sync *Tasks*, and
+`note_count`'s deprecation from its *Get Task*.
 
 **`upcoming` is today and the days after it.** `upcoming 7`, the default, is
 today and the six days after; any number from 1 to 28 is taken, a larger one
@@ -123,9 +157,16 @@ in the view the shell shows. Todoist's own Quick Add parser does the rest:
 server, as typing them into Todoist would. **Run**: the unit tests of the
 hint. **Read**: what Quick Add parses, from the API reference's *Quick Add*.
 
-**A close can be undone, and a task moved to another day.** `reopen` opens a
-closed task again, which is what the popup's Undo runs in the seconds after
-a close. A repeating task is not closed by a close but moved to its next
+**A close can be undone, and a task moved to another day.** `complete` is
+one `item_close`, a Sync command, which does what Todoist's own apps do: a
+task is completed, and a repeating one moved to its next date. `reopen` is
+one `item_uncomplete`, which opens a closed task again, and is what the
+popup's Undo runs in the seconds after a close. Both are Sync commands, and
+not `POST /tasks/<id>/close` and `/reopen` as they were before 1.2.0, so
+that each carries a UUID and is queued where Todoist cannot be reached
+(*Offline*, below): a close sent again by its UUID is not a repeating task
+moved on by two dates. A close Todoist refuses, or a request it refuses
+whole, says `could not close the task`, and no more, as it always has. A repeating task is not closed by a close but moved to its next
 date, which a reopen does not move back, so the popup offers no Undo for one
 and reads `recurring` to know. `postpone` takes `tomorrow`; `next week`, the
 Monday after today, as Todoist's own scheduler means it; or a date,
@@ -164,10 +205,14 @@ type `no date` in a task's date field. The API reference, read as its
 that the update reads `due_string` with the same parser stands on the help
 and not on the reference.
 
-**An id is letters, digits, `_` and `-`.** A task's id goes into the
-request's path, so `complete`, `reopen`, `postpone`, `priority` and `delete`
-refuse one with a `/`, a `?` or anything else before anything is sent:
-`../projects` would otherwise ask Todoist for another path, with the token.
+**An id is letters, digits, `_` and `-`.** A task's id goes into a
+request's path, or a command's arguments and a file's name, so every verb
+that takes one refuses one with a `/`, a `?` or anything else before
+anything is sent: `../projects` would otherwise ask Todoist for another
+path, with the token. Since 1.2.0 the ids of `complete`, `reopen`,
+`priority`, `delete`, `edit`, `comment`, `schedule` and `unschedule` go in a
+command, and are held to the same, since a queued command is kept and sent
+later.
 `subtask` holds its parent's id to the same, and the id it prints to the
 same before it prints one, since that id is what `delete` is given to undo
 a split. **Run**: the unit test, and the stand-in's cases, which hold that
@@ -248,7 +293,8 @@ served. **Read**: the filter's words, from the same help.
 **`priority` sets a task's priority, p1 the highest.** It takes the level as
 Todoist's apps name it, `1` to `4` or `p1` to `p4` in either case, and sends
 the API's number for it, `{"priority": 5 - level}` and nothing else, in one
-`POST /api/v1/tasks/<id>`: `p1` is sent as 4. Every task this program prints
+`item_update` sent to `POST /api/v1/sync`, which was a `POST
+/api/v1/tasks/<id>` before 1.2.0: `p1` is sent as 4. Every task this program prints
 keeps the API's number in its `priority` key, as it always has. The task is
 not read first, as `postpone` reads it: an update that names its priority
 alone leaves its date as it was, so a repeating task is changed as any
@@ -257,10 +303,13 @@ eight spellings are each refused before anything is sent, saying `no token
 configured`, `priority needs a task id` or `priority takes 1, 2, 3 or 4, or
 p1 to p4, p1 the highest`, and a level with a word after it is no level. A
 request that fails says `could not set the task's priority:` and the word
-`status` would, and exits 1, as `postpone`'s does. **Run**: the unit tests
-of the level and the body, `tests/shell/test-cli.sh` with no token, and the
+`status` would, or `refused (<Todoist's tag>)` for a command Todoist
+refused, and exits 1, as `postpone`'s does; one that may have run -- no
+answer, a 5xx, a 429 asked twice -- is queued. **Run**: the unit tests of
+the level and the body, `tests/shell/test-cli.sh` with no token, and the
 stand-in's cases of every spelling, a repeating task, each refusal with
-nothing sent, a 404, a 500, a 401, no answer and a 429. **Read**: from the
+nothing sent, a 400, a 401, a 403, a 404, a command refused, a 500 and no
+answer queued, and a 429. **Read**: from the
 reference's *Update Task*, that `priority` runs "from 1 (normal) to 4
 (urgent)", that a field left out is kept ("Omit this field to keep it
 unchanged"), and that the update answers 200 with the task. That the 4 it
@@ -322,33 +371,158 @@ read, each refusal with nothing sent, an answer naming no usable id, a 401, a
 404, a 500, no answer and a 429. **Read**: the body's fields and that the answer is the task made, from
 the reference's *Create Task*.
 
-**`delete <id>` deletes a task, for good.** One `DELETE /api/v1/tasks/<id>`,
-which Todoist answers with 204 and nothing else. The status is the whole
-answer, so a status below 400 is `{"ok": true}` whatever body came with it.
-**A delete cannot be undone, and Todoist deletes the task's subtasks with
-it.** Nothing here asks first or keeps a copy: the shell holds a removal for
-a while before it runs the verb, and that while is the undo. No token, and
-no id or a bad one, are refused before anything is sent, saying `no token
-configured` or `delete needs a task id`, and a request that fails says
-`could not delete the task:` and the word `status` would, and exits 1.
-**Run**: the unit test of the request, the command line with no token and
-with a token, and the stand-in's cases of the request, a 200 with a body and
-one not JSON, a 404, a 401, a 403, a 500, no answer, a 429 and each id
-refused with nothing sent. **Read**: the 204, and that the subtasks go with
-the task ("Delete a task and all of its subtasks"), from the reference's
-*Delete Task*.
+**`delete <id>` deletes a task, for good.** One `item_delete`, a Sync
+command, queued where Todoist cannot be reached, as every change 1.2.0 sends
+is; it was a `DELETE /api/v1/tasks/<id>` before. **A delete cannot be undone,
+and Todoist deletes the task's subtasks with it.** Nothing here asks first
+or keeps a copy: the shell holds a removal for a while before it runs the
+verb, and that while is the undo. No token, and no id or a bad one, are
+refused before anything is sent, saying `no token configured` or `delete
+needs a task id`, and a request Todoist refuses says `could not delete the
+task:` and the word `status` would, and exits 1. **Run**: the stand-in's
+cases of the command, a 401, a 403, a 404, an answer that says nothing of
+the command, which is queued, a 429 and each id refused with nothing sent.
+**Read**: that the subtasks go with the task ("Delete a task and all its
+sub-tasks"), from the reference's Sync *Delete tasks*.
+
+**`edit <id>` changes a task**, any of its fields at once:
+
+| Field | Takes | Sent as |
+|---|---|---|
+| `--content <words>` | the task's words, not empty | `content` |
+| `--description <words>` | its description; empty takes it away | `description` |
+| `--due <words>` | words Todoist's own parser reads, `every monday 9am` among them, or `none` | `due: {"string": <words>, "lang": "en"}`, or `due: null` |
+| `--deadline <day>` | `YYYY-MM-DD`, or `none` | `deadline: {"date": <day>}`, or `deadline: null` |
+| `--labels <names>` | names split by commas, or `none` | `labels`, the whole list, each name once; `[]` for `none` |
+| `--priority <level>` | as `priority` takes it | `priority`, the API's number |
+| `--project <id>` | a project's id | `item_move` to it |
+| `--section <id>` | a section's id, or `none` for out of its section | `item_move` to it, or to the top of the task's own project |
+
+Each field is `--<field> <value>`, which takes the word after it whatever it
+is, a leading dash and all, or `--<field>=<value>`. Every field but the move
+goes in one `item_update`; a move is one `item_move` after it, since the
+reference's *Update a task* says an update does not move a task, and both go
+in one request, by two UUIDs. A repeating date given as words is a new rule;
+a date given otherwise would end the repetition, which is why `--due` takes
+only words. `--project` and `--section` together are refused, but for
+`--section none` beside a project, which is that project. `--section none`
+alone reads the task first, from Todoist or offline from the copy, for the
+project it stays in, and one in no section is sent nothing, `{"ok": true,
+"message": "it is in no section"}`.
+
+**`--stdin` reads the fields as one JSON object** on stdin, the same names
+as keys: `{"content": "...", "description": "...", "labels": ["a b", "c"],
+"priority": 1, "due": null}`. A null is `none` for `due`, `deadline`,
+`labels` and `section`; `labels` may be a list, its names then holding
+commas or anything else; `priority` a number. Words go on stdin and not on
+the command line because a process's arguments are anybody's on the
+machine to read, in `/proc/<pid>/cmdline` and in `ps`, and a task's words
+are the account's. 64 KiB is read at most, as UTF-8. Every text is sent
+inside the command's JSON as given, its ends trimmed for `content`, so a
+newline or a quote in it is a newline or a quote and never another field.
+
+Refused before anything is sent, saying so: no token; no id or a bad one,
+`edit needs a task id`; a second word that is not a field, `edit takes one
+task id; its words go in --content, or on stdin`; a flag `edit` does not
+take, `edit does not take --<name>`; a field given twice, by flags or by a
+flag and stdin; a field with no word after it; stdin that is not a JSON
+object, or holds a key `edit` does not take; nothing to change; and each
+field's value that is not one, in words that say what it takes. A request
+that fails says `could not edit the task:` and the word `status` would, or
+the refusal's tag, and where Todoist made the update and refused the move,
+`, though 1 of its 2 changes were made`, since a batch is not one
+transaction. **Run**: the unit tests of the words, of stdin and of every
+field's reading, `tests/shell/test-cli.sh`'s thirty-odd refusals before the
+client is made, and `tests/shell/test-offline.sh`'s commands sent, a newline
+and an injected `"type"` in the words, a leading dash, the moves, a read for
+`--section none`, `--stdin`, and a move refused. **Read**: the fields of
+`item_update` and `item_move`, that a due's `string` is parsed with its
+`lang`, that `due: null` takes a date away, and that `labels` replaces the
+whole list, from the reference's Sync *Tasks* and *Due dates*; that
+`deadline: null` clears one, from *Update Task*'s `deadline_date`, which
+the Sync reference does not say of `deadline`.
+
+**`comments <id>` lists a task's comments; `comment <id>` adds one.** Each
+comment is `{id, content, posted_at, file_name}`: its words, Markdown and
+all; when it was posted, as Todoist sends it, an instant in UTC,
+`2026-12-03T22:30:00.000000Z`; and the name of a file attached to it, empty
+where none is. The oldest first, a page of 200, deleted ones left out. Kept
+as `comments-<id>.json` and served as a view is, and worked out offline from
+the copy's comments. An id that is not one is `"no task"` or `"not a task
+id"` in `error`, exit 0, as `project` says one. `comment` reads its words
+from stdin, all of it, its ends trimmed and a newline inside it kept, and
+refuses words on the command line for the reason `--stdin` is given above,
+empty text, and more than Todoist's 15000 characters. It is one `note_add`
+with a UUID and a `temp_id`, and the answer is `{"ok": true, "id": <the
+comment's>}` from the answer's `temp_id_mapping`; queued, it has no id yet.
+**Run**: the stand-in's cases of each. **Read**: the fields, from the
+reference's *Get Comments* and Sync *Task comments*, and the 15000, from
+*Create Comment*.
+
+**`labels` and `sections [project-id]` are what an editor offers.** Each
+label is `{id, name, color, favorite}`, the account's personal labels, a
+page of 200, in Todoist's order: a label shared into a project by someone
+else is not among them, though a task may carry it. Each section is `{id,
+name, project_id}`, one project's where an id is given and every project's
+where none is, a page of 200; an id that is not one is `"not a project id"`.
+Kept as `labels.json`, `sections.json` and `sections-<id>.json`, served as
+a view is, and worked out offline from the copy. **Run**: the stand-in's
+cases of each. **Read**: the fields, from the reference's *Get Labels* and
+*Get Sections*.
+
+**`filter <query...>` is the tasks a Todoist filter finds.** The words after
+the verb, joined by a space, as typed: `#Work & (p1 | @phone)`. One page of
+200, every task of it, by day as `status` sorts, in `status`'s shape. The
+query is Todoist's to read, in English, and one it cannot read is its 400,
+said in `error` as `http 400`. No query, and one past Todoist's 1024
+characters, are said in `error` with nothing sent. Kept as
+`filter-<hash>.json`, by FNV-1a of the query, not the query, which is the
+person's words; served stale as a view is, and never worked out from the
+copy, since only Todoist reads its filters. A query is on the command line,
+unlike a task's words; it is the shell's saved filter or what was typed
+into a search. **Run**: the stand-in's cases of the request, the order, the
+file's name, a query that begins with `--`, a 500 served stale, a 400, no
+query and a long one. **Read**: the 1024, from the reference's *Get Tasks By
+Filter*; and that `lang` names the language a query is written in.
+
+**`schedule <id> <YYYY-MM-DDTHH:MM> <minutes>` puts a task in a time
+block**, and `unschedule <id>` takes it out. A block is a start on this
+machine's clock, `YYYY-MM-DDTHH:MM` or the same with a space for the `T`,
+and a duration of 1 to 1440 minutes, a day being the most Todoist's own
+apps set. It is sent as a floating time, `due: {"date":
+"YYYY-MM-DDTHH:MM:00"}`, which is that time wherever the person is, and
+`duration: {"amount": <minutes>, "unit": "minute"}`, in one `item_update`:
+a task fixed to a zone becomes floating, since a block on a calendar is a
+time on the clock it is drawn on. `unschedule` keeps the day the task falls
+on by this machine's clock, `due: {"date": "YYYY-MM-DD"}`, a time fixed to a
+zone among them, and sends `duration: null`; a task with a duration and no
+time loses the duration alone, and one with neither is sent nothing, `{"ok":
+true, "message": "it has no time"}`. Both read the task first, from Todoist,
+or offline from the copy, where a task the copy does not hold is `could not
+read the task: unreachable`, and both refuse a repeating task, `a repeating
+task's date is its rule, so it is scheduled in Todoist`, since a date set
+from a date "does not allow you to create recurring due dates". **Run**: the
+unit tests of the start, the body and its undoing; `tests/shell/test-cli.sh`
+over twelve ways a start or a length is refused; and
+`tests/shell/test-offline.sh` over a block, a space for the `T`, a day's
+block, a repeating task, a time and a duration taken away, a duration
+alone, neither, a fixed time on a clock ten hours ahead, a task Todoist
+does not have, and offline from the copy. **Read**: the floating date's
+shape, from *Due dates*, and the duration's, from Sync *Tasks*.
 
 ## Offline
 
 **The last good answer is kept, and shown marked.** Each answer `status`,
-`upcoming`, `project`, `projects`, `matrix`, `calendar` and `review` read
-from Todoist is kept as it was printed, with `cached_at`, the moment it was
-read, under `$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/`
-where that is unset or relative: one file a view, `status.json`,
-`upcoming-<days>.json`, `project-<id>.json`, `projects.json`,
-`matrix-<days>.json`, `calendar-<days>.json` and `review.json`, each 0600 in
-a directory of 0700,
-which holds `due-soon`'s record beside them.
+`upcoming`, `project`, `projects`, `matrix`, `calendar`, `review`,
+`labels`, `sections`, `comments` and `filter` read from Todoist is kept as
+it was printed, with `cached_at`, the moment it was read, under
+`$XDG_CACHE_HOME/jayos-todoist/`, or `~/.cache/jayos-todoist/` where that is
+unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
+`project-<id>.json`, `projects.json`, `matrix-<days>.json`,
+`calendar-<days>.json`, `review.json`, `labels.json`, `sections.json`,
+`sections-<id>.json`, `comments-<id>.json` and `filter-<hash>.json`, each
+0600 in a directory of 0700, which holds `due-soon`'s record, the copy and
+the queue below beside them.
 Where Todoist cannot be asked -- nothing answers, an answer is cut short or
 is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
 5xx -- the view prints that answer again with `stale` true, `cached_at`
@@ -369,20 +543,109 @@ serves it and each that does not, the file's mode and contents, each view's
 file, a link, an open directory, a relative `XDG_CACHE_HOME` and a file that
 does not read; and the unit tests of which failures serve it.
 
-**A change made offline is not queued.** `complete`, `add`, `reopen`,
-`postpone`, `priority`, `subtask` and `delete` that cannot reach Todoist
-fail, and say so, rather than being kept to send later. A write that failed may still have run, since a deadline that
-passed after the request went says nothing of whether Todoist acted on it,
-and the REST endpoints these verbs use have nothing that makes sending one
-again safe: Todoist's reference says the API ignores `X-Request-Id`, and
-that a retry runs once only as a Sync command, by its command UUID. A close
-sent twice moves a repeating task on by two dates, and an add or a subtask
-sent twice makes two tasks. A priority set twice is the same priority, but one queued
-while the network was down could land after a change the person has made in
-Todoist since, and undo it. Queuing safely would mean making every change a second
-way, through Sync commands whose UUIDs are kept until they are answered, for
-the minutes a network is down. **Read**: the reference's *Request IDs* and
-*Command UUID*.
+**`sync` keeps a copy of the account, and a view is worked out from it
+offline.** `sync` asks Todoist's Sync endpoint, `POST /api/v1/sync`, for
+the tasks, projects, sections, labels and comments, `resource_types`
+`["items","projects","sections","labels","notes"]`: the whole account the
+first time, `sync_token` `*`, and after that what changed since the last
+sync, by the `sync_token` the last one gave. Each object is kept whole, by
+id, in `sync.json`, 0600, written beside its place, flushed to the disk and
+renamed over it; an incremental answer puts in what it sends, and takes out
+what it says is deleted, a task completed, and a project or a section
+archived; a full one replaces it all. A token Todoist will not go on from,
+answered with a 400, has the whole account asked for again, once, and an
+answer with no `sync_token` changes nothing kept. Its answer is `{ok,
+error, full, synced_at, tasks, sent, queued, dropped}`: whether it all
+worked, why not in `status`'s words, whether Todoist sent the whole
+account, when the copy was brought up to date, how many open tasks it
+holds, how many queued changes Todoist made this time, how many are still
+queued, and the changes Todoist refused (below). Exit 0 where `ok`, and 1
+where not, as a change's failure exits. A caller runs it where `queued`
+says changes are waiting, and now and then besides; the reference's
+*Request limits* allows 1000 incremental syncs and 100 full ones a quarter
+of an hour.
+
+Where Todoist cannot be asked, as above, a view is the newer of its own
+last answer and the view worked out from the copy: every task the copy
+holds, with the queued changes made to them, chosen as Todoist's filter
+would choose them -- today's and the overdue for `status`, the window for
+`upcoming`, `matrix` and `calendar`, the project's for `project`, all of
+them for `review` -- and counted, sorted and cut as an answer is. That
+answer says `offline` true beside `stale`, and `cached_at` is when the copy
+was synced. The newer, so that a copy synced a week ago is not shown over
+the answer the bar read an hour ago, and the view's own answer, served as it
+was, says `offline` false. `projects`, `labels`, `sections` and `comments`
+are worked out the same way; `filter` never is, since only Todoist reads
+its filters, and `search` and `due-soon` serve nothing offline, as before.
+Every view says `synced_at`, when the copy was last synced, empty where it
+never was, and every task view `queued`, how many commands wait to be sent:
+one a change, but an `edit` that moves a task, which is two. **Run**: `tests/shell/test-offline.sh`
+over a full and an incremental sync, every view offline, a 500 served from
+the copy and a 401 not, which answer is newer, a token not gone on from,
+an answer with no token, a refused token and no network; and the unit
+tests of the merge, the order, what is gone and the moment read back.
+**Read**: the endpoint, its form, `sync_token`, `full_sync` and the fields
+that say an object is gone, from the reference's *Sync*.
+
+**A change made offline is queued, and made once.** `complete`, `reopen`,
+`priority`, `delete`, `edit`, `comment`, `schedule` and `unschedule` each
+send Sync commands, each with a UUID made for it, and each change is
+written to the queue, `queue.json`, 0600, flushed to the disk, before it is
+sent, behind any change already waiting, under a lock every change and every
+sync holds, `queue.lock`. The queue is then sent, in order, a hundred
+commands and half a mebibyte a request at most, and each command Todoist
+answers is taken out of it. A change that could not be sent -- nothing
+answered, an answer cut short, a 429 asked twice, a 5xx, or an answer that
+said nothing of it -- stays, and the answer is `{"ok": true, "queued": true,
+"message": "kept on this machine: Todoist could not be reached, and it is
+sent with the next sync"}`, exit 0, since it will be made, and a caller that
+took it for a failure and made it again would make it twice. The next
+change, or `sync`, sends it again by the same UUID, and Todoist does not run
+a command a second time that has the UUID of one it ran (the reference's
+*Command UUID*), so a change whose answer was lost on the way back, or whose
+run was killed with the request out, is made once. A view read meanwhile,
+from Todoist or from the copy, has the queued changes made to it, so far as
+this program can make them: a close takes a task away, but not one that
+repeats, which Todoist moves on; a delete takes its subtasks too; an
+update's fields are set, but for a date given as words, which only
+Todoist's parser reads. `due-soon` reminds of none of a task closed
+offline. 1000 changes waiting is the most kept, and one more is refused.
+
+What Todoist refuses is said, not kept to be refused again: the server's
+word stands. A change it refuses as it is made exits 1, `could not ...:
+refused (<its error_tag>)`; one refused from the queue is written to
+`dropped.json`, said on stderr, and listed by the next `sync` in `dropped`,
+`{uuid, verb, task_id, error, at}`, once; a change made after it says
+`<n> change(s) made earlier were refused by Todoist; sync says which` in
+`message`. A request Todoist refuses whole, a 400 or another 4xx but a 401,
+a 403 or a 429, ran none of its commands and will not if sent again (the
+reference's *Batching commands*), so they are dropped, said the same way. A
+refused token keeps the queue, since the person can put that right, and the
+change that met it is taken out and fails, since queued it would be made
+after an answer that said it was not. Where the queue cannot be kept -- the
+cache directory is a link, or another account's -- a change is sent
+without it, and one that cannot be sent fails, as before 1.2.0. A queue
+that does not read is moved aside, `queue.json.unread-<seconds>`, and said,
+never written over.
+
+`postpone`, `add` and `subtask` are still sent as before, and not queued:
+`postpone` reads the task to write its new day, `add` is Quick Add, which
+has no command, and `subtask`'s answer is the id of the task it made, which
+a split's undo deletes, and which a queued one would not have. **Run**:
+`tests/shell/test-offline.sh` over a close and an edit queued and sent in
+order by their UUIDs, a queue then empty and a sync that sends nothing, a
+comment whose answer never came, a run killed with its request out, six
+changes made at once, a refusal said once and a change made after one, a
+refused token, a request refused whole, a queue that does not read and one
+that cannot be kept; `tests/shell/test-api.sh` over each converted verb;
+and the unit tests of the replay, the batches, the refusals and what a
+change comes to. **Read**: that Todoist skips a command whose UUID it ran,
+for at least fourteen days, that a batch is not one transaction, that a 5xx
+leaves the commands before it made and a 400 none, the hundred commands a
+request, and the 1 MiB a POST, from the reference's *Sync* and *Request
+limits*. No test here has Todoist skip a UUID: the stand-in answers `ok` to
+whatever it is sent, and what is held is that the same UUID is sent again,
+never a new one.
 
 ## The token
 
@@ -453,8 +716,8 @@ host and no port, each sending nothing; and the unit tests of what is taken.
 ## What has run, and what has only been read
 
 Run here: `cargo test` (the program's unit tests and the copied `support`
-modules'), `tests/shell/test-cli.sh` and `tests/shell/test-api.sh` over the
-debug build, `tests/shell/test-packaging.sh`, and `tests/shell/test-check.sh`,
+modules'), `tests/shell/test-cli.sh`, `tests/shell/test-api.sh` and
+`tests/shell/test-offline.sh` over the debug build, `tests/shell/test-packaging.sh`, and `tests/shell/test-check.sh`,
 which runs `tools/check.sh`'s list of shell scripts, its ShellCheck step and
 its crate step's Clippy against stand-ins. The stand-in,
 `tests/shell/lib/stand-in-todoist.py`, answers what Todoist's API reference
@@ -555,8 +818,47 @@ naming `none`, and `postpone_date` reading it as today. Three were of the
 dispatch: `review` dropped, `delete` put before `subtask`, and the three left
 out of the unknown verb's list.
 
+For 1.2.0, the nine verbs, the copy, the queue, the seven task keys and
+`complete`, `reopen`, `priority` and `delete` as Sync commands, with Rust
+1.100.1: `cargo test` passed 124, 104 of them the program's, eighteen
+more than 1.1.0's, and 20 of `support`'s. `tests/shell/test-cli.sh` passed
+168, eighty more; `tests/shell/test-api.sh` 329, its cases of the four
+verbs rewritten for the commands they send; `tests/shell/test-offline.sh`,
+new, 119; and `tests/shell/test-packaging.sh` its 41, over a `files.txt`
+naming the eight new contract files. rustfmt's check and Clippy over every
+target, with every warning an error, found nothing, and `tools/check.sh`
+whole ended on `ok, nothing to fix`, exit 0 with no case left unexercised,
+with ShellCheck 0.11.0, which found nothing at warning or above in the
+twelve scripts. The stand-in learnt the Sync endpoint: a form's fields, and
+an answer made from the commands sent, since a case cannot know the UUIDs
+the program makes. Thirty mutations of the new code were made, one at a
+time, each put back, and each was caught by `cargo test`,
+`tests/shell/test-cli.sh`, `tests/shell/test-offline.sh` or
+`tools/contract.sh` -- one, the reminders made from a view without the
+queued changes, only once its case was added: an unanswered command taken
+as done; a new UUID made each time a command is sent; a refused token
+dropping the batch; a 400 keeping it; a full sync not clearing the copy; a
+completed task kept in it; a repeating task closed away; `edit`'s level
+sent as typed; a block in days; `unschedule` keeping the time; a change
+queued that was never written down; a refused token queued; Todoist's
+message repeated in a refusal; `--field=` not read; a hundred and one
+commands a batch; a deadline's time kept; a duration in days read as
+minutes; a view's `cached_at` read back as never; nothing written before a
+change is sent; the copy served over a newer answer; no lock; the whole
+account asked for every time; a token Todoist will not go on from not asked
+again; a refusal not noted by `sync`; the refusals never cleared; the
+queued changes not made to a view read now, or to the reminders;
+`schedule` of a repeating task; `comment` taking its words from the command
+line; and `sync` left out of the dispatch.
+
 Read and not run: every request against Todoist itself, which no test here
-makes, the six 1.1.0 verbs' and `postpone none`'s among them, and makepkg
-over either recipe.
+makes, the six 1.1.0 verbs' and `postpone none`'s among them, the Sync
+endpoint and every command 1.2.0 sends, and makepkg over either recipe.
+That Todoist runs a command once by its UUID, that `due: null` and
+`deadline: null` clear a date and a deadline in an `item_update`, that a
+400 is how it refuses a sync token it will not go on from, and which
+objects an incremental sync sends to say one is gone, stand on its
+reference, read on 2026-12-19 as `openapi.json`, and on no answer of
+Todoist's.
 ShellCheck 0.12.0 has run over the scripts here since 1.0.1's last commit,
 finding nothing at warning or above, where this said it had not run.

@@ -11,3 +11,10 @@ recurring
 project_id
 parent_id
 added
+description
+labels
+section_id
+recurrence
+duration
+deadline
+comment_count
