@@ -609,7 +609,8 @@ run was killed with the request out, is made once. A view read meanwhile,
 from Todoist or from the copy, has the queued changes made to it, so far as
 this program can make them: a close or a delete takes a task away with
 every task under it, to any depth, but a close not one that repeats, which
-Todoist moves on and whose subtasks stay; an
+Todoist moves on and whose subtasks stay, unless its date was taken off
+first; an
 update's fields are set, but for a date given as words, which only
 Todoist's parser reads. `due-soon` reminds of none of a task closed
 offline. 1000 changes waiting is the most kept, and one more is refused.

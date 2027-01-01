@@ -2636,7 +2636,7 @@ impl Local {
             return tasks;
         }
         let known = self.copy.as_ref().map(|copy| copy.tasks(offset)).unwrap_or_default();
-        overlay(tasks, &known, &self.queue, offset)
+        overlay(tasks, known, &self.queue, offset)
     }
 }
 
@@ -2651,10 +2651,12 @@ impl Local {
 /// having no copy here to put back.
 ///
 /// `known` is every task the copy holds. A view is a part of them, and a
-/// subtask due today is in one that its parent, with no date, is not.
+/// subtask due today is in one that its parent, with no date, is not. An
+/// update is made to it too, so a task that has stopped repeating is closed as
+/// one that does not.
 fn overlay(
     mut tasks: Vec<Task>,
-    known: &[Task],
+    mut known: Vec<Task>,
     queue: &[Command],
     offset: UtcOffset,
 ) -> Vec<Task> {
@@ -2662,13 +2664,13 @@ fn overlay(
         let args = &command.args;
         let id = text_of(args.get("id"));
         match command.kind.as_str() {
-            "item_close" if tasks.iter().chain(known).any(|t| t.id == id && t.recurring) => {}
+            "item_close" if tasks.iter().chain(&known).any(|t| t.id == id && t.recurring) => {}
             "item_close" | "item_delete" => {
-                let taken = with_subtasks(&id, &tasks, known);
+                let taken = with_subtasks(&id, &tasks, &known);
                 tasks.retain(|t| !taken.contains(&t.id));
             }
             "item_update" => {
-                if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                for task in tasks.iter_mut().chain(&mut known).filter(|t| t.id == id) {
                     apply_update(task, args, offset);
                 }
             }
@@ -6299,7 +6301,7 @@ mod tests {
                 "e",
             ),
         ];
-        let got = overlay(tasks.clone(), &[], &queue, UtcOffset::UTC);
+        let got = overlay(tasks.clone(), Vec::new(), &queue, UtcOffset::UTC);
         assert_eq!(got.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["r", "e"]);
         let e = &got[1];
         assert_eq!((e.content.as_str(), e.description.as_str(), e.priority), ("new", "d", 4));
@@ -6317,14 +6319,14 @@ mod tests {
             "edit",
             "e",
         );
-        let kept = overlay(tasks.clone(), &[], &[words], UtcOffset::UTC);
+        let kept = overlay(tasks.clone(), Vec::new(), &[words], UtcOffset::UTC);
         assert_eq!(
             kept[3].day, "2026-12-20",
             "words are Todoist's to read, and the date stays until a sync"
         );
         let none =
             Command::new("item_update", serde_json::json!({ "id": "e", "due": null }), "edit", "e");
-        let cleared = overlay(tasks.clone(), &[], &[none], UtcOffset::UTC);
+        let cleared = overlay(tasks.clone(), Vec::new(), &[none], UtcOffset::UTC);
         assert_eq!(
             (cleared[3].due.as_str(), cleared[3].day.as_str(), cleared[3].time.as_str()),
             ("", "", "")
@@ -6337,9 +6339,9 @@ mod tests {
         );
         let mut sectioned = tasks.clone();
         sectioned[3].section_id = "s1".into();
-        let moved = overlay(sectioned, &[], &[moved], UtcOffset::UTC);
+        let moved = overlay(sectioned, Vec::new(), &[moved], UtcOffset::UTC);
         assert_eq!((moved[3].project_id.as_str(), moved[3].section_id.as_str()), ("p2", ""));
-        assert_eq!(overlay(tasks.clone(), &[], &[], UtcOffset::UTC), tasks);
+        assert_eq!(overlay(tasks.clone(), Vec::new(), &[], UtcOffset::UTC), tasks);
     }
 
     #[test]
@@ -6362,7 +6364,7 @@ mod tests {
             Command::new("item_delete", serde_json::json!({ "id": id }), "delete", "a task")
         };
         let left = |tasks: &[Task], known: &[Task], command: Command| -> Vec<String> {
-            overlay(tasks.to_vec(), known, &[command], UtcOffset::UTC)
+            overlay(tasks.to_vec(), known.to_vec(), &[command], UtcOffset::UTC)
                 .into_iter()
                 .map(|t| t.id)
                 .collect()
@@ -6384,6 +6386,15 @@ mod tests {
         assert_eq!(left(&repeats, &[], close("top")).len(), 6);
         assert_eq!(left(&repeats[..1], &repeats, close("top")), ["great-grandchild"]);
         assert_eq!(left(&repeats, &[], delete("top")), ["other", "others"]);
+
+        // One whose date was taken off first repeats no more.
+        let undated =
+            Command::new("item_update", serde_json::json!({ "id": "top", "due": null }), "e", "e");
+        for view in [&repeats[..], &repeats[..1]] {
+            let queue = [undated.clone(), close("top")];
+            let left = overlay(view.to_vec(), repeats.clone(), &queue, UtcOffset::UTC);
+            assert!(left.iter().all(|t| t.id.starts_with("other")), "{left:?}");
+        }
 
         // Two that name each other, and a command with no id.
         let round = [under("a", "b"), under("b", "a"), under("c", "")];
