@@ -522,7 +522,9 @@ unset or relative: one file a view, `status.json`, `upcoming-<days>.json`,
 `calendar-<days>.json`, `review.json`, `labels.json`, `sections.json`,
 `sections-<id>.json`, `comments-<id>.json` and `filter-<hash>.json`, each
 0600 in a directory of 0700, which holds `due-soon`'s record, the copy and
-the queue below beside them.
+the queue below beside them. There is a `comments-` file for each task whose
+comments were read and a `filter-` one for each query asked, so a `sync` that
+works takes away those of either that are more than 30 days old.
 Where Todoist cannot be asked -- nothing answers, an answer is cut short or
 is not JSON, as a captive portal's page is not, a 429 is asked twice, or a
 5xx -- the view prints that answer again with `stale` true, `cached_at`
@@ -605,8 +607,9 @@ a command a second time that has the UUID of one it ran (the reference's
 *Command UUID*), so a change whose answer was lost on the way back, or whose
 run was killed with the request out, is made once. A view read meanwhile,
 from Todoist or from the copy, has the queued changes made to it, so far as
-this program can make them: a close takes a task away, but not one that
-repeats, which Todoist moves on; a delete takes its subtasks too; an
+this program can make them: a close or a delete takes a task away with
+every task under it, to any depth, but a close not one that repeats, which
+Todoist moves on and whose subtasks stay; an
 update's fields are set, but for a date given as words, which only
 Todoist's parser reads. `due-soon` reminds of none of a task closed
 offline. 1000 changes waiting is the most kept, and one more is refused.
