@@ -15,7 +15,7 @@ program's code, read and not run.
 | `status` | `GET /api/v1/tasks/filter?query=today \| overdue&lang=en&limit=200` | `{configured, count, overdue, tasks, error, stale, cached_at}` |
 | `complete <id>` | `POST /api/v1/sync` with one `item_close` | `{"ok": true}`, or `{"ok": true, "queued": true, ...}` where Todoist cannot be reached, or `{"ok": false, "error": ...}` and exit 1 |
 | `add [--project=<id>] <text...>` | `POST /api/v1/tasks/quick` with `{"text": ...}`, then `POST /api/v1/tasks/<new id>/move` with `{"project_id": ...}` where the text names no project | the same envelope, and `message` where the move did not happen |
-| `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks |
+| `search <term...>` | `GET /api/v1/tasks/filter?query=search: <term>&lang=en` | a list of tasks, or what `status` prints with why in `error` where Todoist could not be asked |
 | `check` | what `status` asks | lines for a person, and exit 0 only when the token works |
 | `upcoming [days]` | `GET /api/v1/tasks/filter?query=today \| next <days> days&lang=en&limit=200` | what `status` prints |
 | `project <id>` | `GET /api/v1/tasks?project_id=<id>&limit=200` | what `status` prints |

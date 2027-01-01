@@ -247,7 +247,8 @@ ST=$(run due-soon 30)
 check "due-soon: still names nothing offline" "0|unreachable|0|false" \
     "$ST|$(out .error)|$(out .count)|$(out .stale)"
 ST=$(run search bank)
-check "search: still an empty list offline" "0|[]" "$ST|$(cat "$WORK/out")"
+check "search: nothing of the copy's offline, and why" "0|unreachable|0|false" \
+    "$ST|$(out .error)|$(out .count)|$(out .offline)"
 API=$ONLINE
 scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
 ST=$(run status)

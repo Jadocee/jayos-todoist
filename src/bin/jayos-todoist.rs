@@ -1860,9 +1860,10 @@ fn remind_once(soon: Vec<(i64, Task)>, now: OffsetDateTime) -> Option<Vec<Task>>
 /// find the thing you scheduled for next month. It is also not sorted: the
 /// order Todoist returns is the order the launcher lists.
 ///
-/// Every failure is an empty array, including a rejected token. appLauncher.qml
-/// shows "No matching tasks" for that, which is wrong but is what it has always
-/// shown -- and the launcher has no room to explain an API error mid-keystroke.
+/// Where Todoist refused it or could not be reached it prints what `filter`
+/// does, the object with why in `error`, and not an empty list, which the
+/// launcher and the popup read as nothing found. Nothing typed and no token are
+/// an empty list still: nothing was asked.
 fn cmd_search(term: &str, clock: Clock) -> ExitCode {
     let term = term.trim();
     let Some(tok) = token() else {
@@ -1882,7 +1883,11 @@ fn cmd_search(term: &str, clock: Clock) -> ExitCode {
             tasks.truncate(MAX_TASKS);
             emit::json(&tasks)
         }
-        Err(_) => emit::empty_list(),
+        Err(error) => emit::json(&Status {
+            configured: true,
+            error: status_error(&error),
+            ..Status::default()
+        }),
     }
 }
 

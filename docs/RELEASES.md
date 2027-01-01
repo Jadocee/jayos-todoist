@@ -144,6 +144,10 @@ of it, so JayOS can offer each feature where the installed package's
 or deleted while Todoist cannot be reached takes every task under it out of
 the views, where a close left them all and a delete the ones below the first
 level, and a sync takes away kept comments and filter answers past 30 days.
+And a search Todoist refused, or that could not reach it, prints why, in the
+object a filter prints, where it printed an empty list that read as nothing
+found. JayOS's launcher already says it, and its popup, which took a list
+alone, says Todoist could not be read until a later JayOS gives the reason.
 
 ## What has run, and what has only been read
 
