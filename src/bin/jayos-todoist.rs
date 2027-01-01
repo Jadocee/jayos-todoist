@@ -95,7 +95,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt;
 use std::fs;
@@ -103,7 +103,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
 /// The unified API, and the only one.
@@ -1586,6 +1586,35 @@ fn keep(name: &str, answer: &impl Serialize, read_at: OffsetDateTime) {
     }
 }
 
+/// How long an answer kept for one task's comments, or for one filter, is
+/// kept after it was last read from Todoist.
+const KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Take away the kept answers nothing has read in `KEPT_FOR`. Each task whose
+/// comments are opened and each filter typed leaves a file, and none was ever
+/// taken away. Only those two: the other views are as many as the account's
+/// projects, and the copy and the queue are in the same directory. An error
+/// leaves the file for the next sync.
+fn prune_answers(dir: &Path, now: SystemTime) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !(name.starts_with("comments-") || name.starts_with("filter-"))
+            || !name.ends_with(".json")
+        {
+            continue;
+        }
+        let age = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok());
+        if age.is_some_and(|age| age > KEPT_FOR) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Write `text` to `path`, in the cache directory, 0600: beside it first and
 /// renamed over it, so that a reader finds the old file or the new one and
 /// never half of one.
@@ -1831,9 +1860,10 @@ fn remind_once(soon: Vec<(i64, Task)>, now: OffsetDateTime) -> Option<Vec<Task>>
 /// find the thing you scheduled for next month. It is also not sorted: the
 /// order Todoist returns is the order the launcher lists.
 ///
-/// Every failure is an empty array, including a rejected token. appLauncher.qml
-/// shows "No matching tasks" for that, which is wrong but is what it has always
-/// shown -- and the launcher has no room to explain an API error mid-keystroke.
+/// Where Todoist refused it or could not be reached it prints what `filter`
+/// does, the object with why in `error`, and not an empty list, which the
+/// launcher and the popup read as nothing found. Nothing typed and no token are
+/// an empty list still: nothing was asked.
 fn cmd_search(term: &str, clock: Clock) -> ExitCode {
     let term = term.trim();
     let Some(tok) = token() else {
@@ -1853,7 +1883,11 @@ fn cmd_search(term: &str, clock: Clock) -> ExitCode {
             tasks.truncate(MAX_TASKS);
             emit::json(&tasks)
         }
-        Err(_) => emit::empty_list(),
+        Err(error) => emit::json(&Status {
+            configured: true,
+            error: status_error(&error),
+            ..Status::default()
+        }),
     }
 }
 
@@ -2603,7 +2637,11 @@ impl Local {
                 task.comment_count = counts.get(&task.id).copied().unwrap_or(0);
             }
         }
-        overlay(tasks, &self.queue, offset)
+        if self.queue.is_empty() {
+            return tasks;
+        }
+        let known = self.copy.as_ref().map(|copy| copy.tasks(offset)).unwrap_or_default();
+        overlay(tasks, known, &self.queue, offset)
     }
 }
 
@@ -2611,19 +2649,33 @@ impl Local {
 ///
 /// What each command does is read from its own arguments, as Todoist would
 /// do it, so far as this program can say without Todoist: a close takes a
-/// task away, but not one that repeats, which Todoist moves to a next date
-/// only it can work out; a due date given as words is left as it was,
+/// task away with every task under it, but not one that repeats, which
+/// Todoist moves to a next date only it can work out; a delete takes the same;
+/// a due date given as words is left as it was,
 /// since only Todoist's parser reads them. A reopened task is not put back,
 /// having no copy here to put back.
-fn overlay(mut tasks: Vec<Task>, queue: &[Command], offset: UtcOffset) -> Vec<Task> {
+///
+/// `known` is every task the copy holds. A view is a part of them, and a
+/// subtask due today is in one that its parent, with no date, is not. An
+/// update is made to it too, so a task that has stopped repeating is closed as
+/// one that does not.
+fn overlay(
+    mut tasks: Vec<Task>,
+    mut known: Vec<Task>,
+    queue: &[Command],
+    offset: UtcOffset,
+) -> Vec<Task> {
     for command in queue {
         let args = &command.args;
         let id = text_of(args.get("id"));
         match command.kind.as_str() {
-            "item_close" => tasks.retain(|t| t.id != id || t.recurring),
-            "item_delete" => tasks.retain(|t| t.id != id && t.parent_id != id),
+            "item_close" if tasks.iter().chain(&known).any(|t| t.id == id && t.recurring) => {}
+            "item_close" | "item_delete" => {
+                let taken = with_subtasks(&id, &tasks, &known);
+                tasks.retain(|t| !taken.contains(&t.id));
+            }
             "item_update" => {
-                if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+                for task in tasks.iter_mut().chain(&mut known).filter(|t| t.id == id) {
                     apply_update(task, args, offset);
                 }
             }
@@ -2648,6 +2700,26 @@ fn overlay(mut tasks: Vec<Task>, queue: &[Command], offset: UtcOffset) -> Vec<Ta
         }
     }
     tasks
+}
+
+/// `id` and the id of every task under it, to any depth, in `tasks` and
+/// `known`. Each pass adds a level, and one that adds nothing is the last, so
+/// tasks that name each other as their parents end it too.
+fn with_subtasks(id: &str, tasks: &[Task], known: &[Task]) -> BTreeSet<String> {
+    let mut found = BTreeSet::from([id.to_string()]);
+    // A task at the top names no parent, and is under nothing.
+    found.remove("");
+    loop {
+        let before = found.len();
+        for task in tasks.iter().chain(known) {
+            if found.contains(&task.parent_id) {
+                found.insert(task.id.clone());
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
 }
 
 /// One `item_update`'s fields made to `task`, those this program can read.
@@ -3316,6 +3388,9 @@ fn cmd_sync(clock: Clock) -> ExitCode {
             dropped: queue.dropped(false),
             ..reply
         });
+    }
+    if let Some(dir) = &queue.dir {
+        prune_answers(dir, SystemTime::now());
     }
     reply.ok = true;
     reply.full = full;
@@ -5883,7 +5958,7 @@ mod tests {
 
     #[test]
     fn a_uuid_is_version_4_and_never_the_same_twice() {
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = BTreeSet::new();
         for _ in 0..2000 {
             let uuid = new_uuid();
             let parts: Vec<&str> = uuid.split('-').collect();
@@ -6231,7 +6306,7 @@ mod tests {
                 "e",
             ),
         ];
-        let got = overlay(tasks.clone(), &queue, UtcOffset::UTC);
+        let got = overlay(tasks.clone(), Vec::new(), &queue, UtcOffset::UTC);
         assert_eq!(got.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), ["r", "e"]);
         let e = &got[1];
         assert_eq!((e.content.as_str(), e.description.as_str(), e.priority), ("new", "d", 4));
@@ -6249,14 +6324,14 @@ mod tests {
             "edit",
             "e",
         );
-        let kept = overlay(tasks.clone(), &[words], UtcOffset::UTC);
+        let kept = overlay(tasks.clone(), Vec::new(), &[words], UtcOffset::UTC);
         assert_eq!(
             kept[3].day, "2026-12-20",
             "words are Todoist's to read, and the date stays until a sync"
         );
         let none =
             Command::new("item_update", serde_json::json!({ "id": "e", "due": null }), "edit", "e");
-        let cleared = overlay(tasks.clone(), &[none], UtcOffset::UTC);
+        let cleared = overlay(tasks.clone(), Vec::new(), &[none], UtcOffset::UTC);
         assert_eq!(
             (cleared[3].due.as_str(), cleared[3].day.as_str(), cleared[3].time.as_str()),
             ("", "", "")
@@ -6269,9 +6344,110 @@ mod tests {
         );
         let mut sectioned = tasks.clone();
         sectioned[3].section_id = "s1".into();
-        let moved = overlay(sectioned, &[moved], UtcOffset::UTC);
+        let moved = overlay(sectioned, Vec::new(), &[moved], UtcOffset::UTC);
         assert_eq!((moved[3].project_id.as_str(), moved[3].section_id.as_str()), ("p2", ""));
-        assert_eq!(overlay(tasks.clone(), &[], UtcOffset::UTC), tasks);
+        assert_eq!(overlay(tasks.clone(), Vec::new(), &[], UtcOffset::UTC), tasks);
+    }
+
+    #[test]
+    fn a_task_closed_or_deleted_offline_takes_every_task_under_it() {
+        let under = |id: &str, parent: &str| {
+            let mut task = task("2026-12-20", 1, id);
+            task.id = id.into();
+            task.parent_id = parent.into();
+            task
+        };
+        let tasks = vec![
+            under("great-grandchild", "grandchild"),
+            under("top", ""),
+            under("child", "top"),
+            under("grandchild", "child"),
+            under("other", ""),
+            under("others", "other"),
+        ];
+        let delete = |id: &str| {
+            Command::new("item_delete", serde_json::json!({ "id": id }), "delete", "a task")
+        };
+        let left = |tasks: &[Task], known: &[Task], command: Command| -> Vec<String> {
+            overlay(tasks.to_vec(), known.to_vec(), &[command], UtcOffset::UTC)
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        };
+        assert_eq!(left(&tasks, &[], close("top")), ["other", "others"]);
+        assert_eq!(left(&tasks, &[], delete("top")), ["other", "others"]);
+        assert_eq!(
+            left(&tasks, &[], delete("child")),
+            ["top", "other", "others"],
+            "what is above it stays"
+        );
+        // A view with the lowest alone, as one due today under tasks with no
+        // date is: what is between is in the copy.
+        assert_eq!(left(&tasks[..1], &tasks, close("top")), [""; 0]);
+
+        // A repeating task moves on, and keeps what is under it.
+        let mut repeats = tasks.clone();
+        repeats[1].recurring = true;
+        assert_eq!(left(&repeats, &[], close("top")).len(), 6);
+        assert_eq!(left(&repeats[..1], &repeats, close("top")), ["great-grandchild"]);
+        assert_eq!(left(&repeats, &[], delete("top")), ["other", "others"]);
+
+        // One whose date was taken off first repeats no more.
+        let undated =
+            Command::new("item_update", serde_json::json!({ "id": "top", "due": null }), "e", "e");
+        for view in [&repeats[..], &repeats[..1]] {
+            let queue = [undated.clone(), close("top")];
+            let left = overlay(view.to_vec(), repeats.clone(), &queue, UtcOffset::UTC);
+            assert!(left.iter().all(|t| t.id.starts_with("other")), "{left:?}");
+        }
+
+        // Two that name each other, and a command with no id.
+        let round = [under("a", "b"), under("b", "a"), under("c", "")];
+        assert_eq!(left(&round, &[], close("a")), ["c"]);
+        assert_eq!(left(&round, &[], delete("")), ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn a_kept_answer_goes_a_month_after_it_was_read_and_nothing_else_does() {
+        let dir = env::temp_dir().join(format!("jayos-todoist-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("a directory");
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        for (name, age) in [
+            ("comments-new.json", 29),
+            ("comments-old.json", 31),
+            ("filter-new.json", 29),
+            ("filter-old.json", 31),
+            ("queue.json", 400),
+            ("synced.json", 400),
+            ("status.json", 400),
+            ("project-1.json", 400),
+            ("comments-old.txt", 400),
+        ] {
+            let file = fs::File::create(dir.join(name)).expect("a file");
+            file.set_modified(now - day * age).expect("its time set");
+        }
+        prune_answers(&dir, now);
+        let mut left: Vec<String> = fs::read_dir(&dir)
+            .expect("the directory")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            left,
+            [
+                "comments-new.json",
+                "comments-old.txt",
+                "filter-new.json",
+                "project-1.json",
+                "queue.json",
+                "status.json",
+                "synced.json"
+            ]
+        );
     }
 
     #[test]

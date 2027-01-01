@@ -269,7 +269,11 @@ run search milk >/dev/null
 check "twenty of twenty-five" "20" "$(out length)"
 scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
 ST=$(run search milk)
-check "a failure is an empty list, and success" "0|[]" "$ST|$(cat "$WORK/out")"
+check "a failure is no list but why, in status's shape, and success" "0|object|true|0|http 500" \
+    "$ST|$(out type)|$(out .configured)|$(out '.tasks | length')|$(out .error)"
+scenario "$(answer 'GET /api/v1/tasks/filter' 401 '{}')"
+ST=$(run search milk)
+check "  and a token Todoist refuses is said as any view says it" "0|unauthorised" "$ST|$(out .error)"
 
 echo
 echo "upcoming: the next days, each task with its day"

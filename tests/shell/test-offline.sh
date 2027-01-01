@@ -247,7 +247,8 @@ ST=$(run due-soon 30)
 check "due-soon: still names nothing offline" "0|unreachable|0|false" \
     "$ST|$(out .error)|$(out .count)|$(out .stale)"
 ST=$(run search bank)
-check "search: still an empty list offline" "0|[]" "$ST|$(cat "$WORK/out")"
+check "search: nothing of the copy's offline, and why" "0|unreachable|0|false" \
+    "$ST|$(out .error)|$(out .count)|$(out .offline)"
 API=$ONLINE
 scenario "$(answer 'GET /api/v1/tasks/filter' 500 '{}')"
 ST=$(run status)
@@ -289,7 +290,13 @@ INCREMENT=$(jq -nc --arg t "$TODAY" '{sync_token: "tok-2", full_sync: false,
     projects: [{id: "p2", name: "Work", is_archived: true}],
     sections: [], labels: []}')
 scenario "$(synced "$INCREMENT")"
+: > "$KEPT/comments-long-ago.json"
+: > "$KEPT/filter-lately.json"
+touch -d '31 days ago' "$KEPT/comments-long-ago.json"
+touch -d '29 days ago' "$KEPT/filter-lately.json"
 ST=$(run sync)
+check "a sync takes away comments kept past 30 days, and not a filter's answer short of it" "gone|kept" \
+    "$([[ -e "$KEPT/comments-long-ago.json" ]] && echo kept || echo gone)|$([[ -e "$KEPT/filter-lately.json" ]] && echo kept || echo gone)"
 check "the next sync sends the token the last one gave" "0|1|tok-1|true|false|3" \
     "$ST|$(asked)|$(first .body.sync_token)|$(out .ok)|$(out .full)|$(out .tasks)"
 check "  a task completed and one deleted are taken out, one changed and one new put in" "i1 i2 i5|call the bank again" \

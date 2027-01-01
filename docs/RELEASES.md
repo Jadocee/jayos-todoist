@@ -140,6 +140,15 @@ told will be made. A `verbs.txt` that names `sync` is of a release with all
 of it, so JayOS can offer each feature where the installed package's
 `verbs.txt` names its verbs, and pin either release.
 
+1.2.1 is a patch release, and the contract is as 1.2.0 left it. A task closed
+or deleted while Todoist cannot be reached takes every task under it out of
+the views, where a close left them all and a delete the ones below the first
+level, and a sync takes away kept comments and filter answers past 30 days.
+And a search Todoist refused, or that could not reach it, prints why, in the
+object a filter prints, where it printed an empty list that read as nothing
+found. JayOS's launcher already says it, and its popup, which took a list
+alone, says Todoist could not be read until a later JayOS gives the reason.
+
 ## What has run, and what has only been read
 
 Run, in a container that is not Arch: `tests/shell/test-packaging.sh`, with
